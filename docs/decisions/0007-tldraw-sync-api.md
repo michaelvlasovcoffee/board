@@ -110,6 +110,33 @@ return <Tldraw store={store} userInfo={userInfo} shapeUtils={defaultShapeUtils} 
   the deprecated `initialSnapshot`/`onDataChange` path remain available; the persistence adapter is the
   only seam that changes.
 
+## Phase 2 test strategy — persistence & restart (AC-5.1/5.3/5.4)
+
+Realtime + async RSC can't be unit-tested → these are **Playwright** specs (`e2e/persistence.spec.ts`).
+A reload while the room is still warm in memory only proves the server round-trip, NOT Postgres
+durability — so durability tests must force a **cold room** (or a real restart) between edit and
+re-open:
+
+- **Persist happened (AC-5.1):** after an edit, poll until the `board_snapshots` row exists / its
+  `updated_at` advances. Expose a tiny **test-only** read (e.g. `GET /api/boards/[id]/snapshot`
+  returning `{ exists, updatedAt }`, or query Drizzle in a Node fixture). Assert it appears within
+  the debounce window (~1–2 s). Do **not** sleep on wall-clock; poll with `expect.poll`.
+- **Durable reload (AC-5.3), no process restart:** edit → close the page / navigate away so the
+  **last client leaves** → the room's `onSessionRemoved (numSessionsRemaining===0)` does a final
+  persist + `room.close()` (eviction). Re-open the board → the room **cold-loads from Postgres** →
+  assert the shape is present. This proves Postgres durability without restarting anything.
+- **Restart all processes (AC-5.4):** the literal exit-gate test. Keep the sync server on `:5858`
+  (its `NEXT_PUBLIC_SYNC_URL` is fixed), then within the spec **kill and respawn** it:
+  `lsof -ti:5858 | xargs kill` → `spawn('npx', ['tsx','server/sync-server.ts'], { env })` → wait for
+  `GET :5858/healthz` 200 again → reload the page → tldraw `useSync` auto-reconnects (AC-3.3) → the
+  room cold-loads from Postgres → assert the shape persists. Clean up the spawned process in
+  `afterAll`. (Playwright's `webServer` started the original; killing it is fine — the spec owns the
+  restarted instance.) Gate this single spec with `test.describe.serial` and a generous timeout.
+
+Persist must be **debounced** (~1–2 s, AC-5.1) and **always run on eviction** (AC-5.2). Snapshot
+writes are an **upsert** by `board_id` (idempotent). The web app must NEVER write canvas state — only
+the sync server (CONVENTIONS §7).
+
 ## Source of truth
 
 Verified against the installed type definitions on 2026-06-06:
