@@ -12,15 +12,15 @@ Legend: `→` depends on · `[P]` parallelizable · `AC-x.y` from `docs/PRD.md`.
 ## Phase 0 — Bootstrap & green baseline
 *Goal: a runnable two-process skeleton with a green `npm run verify` to protect from here on.*
 
-- **T0.1 — Scaffold Next.js app.** `npx create-next-app@latest . --typescript --app --tailwind --eslint=false --use-npm`.
+- [x] **T0.1 — Scaffold Next.js app.** `npx create-next-app@latest . --typescript --app --tailwind --eslint=false --use-npm`.
   If it refuses on the non-empty dir, scaffold in a temp dir and move files up, **preserving**
-  `docs/`, `.claude/`, `.gitignore`, `.git/`.
-- **T0.2 — Install dependencies.**
-  - runtime: `tldraw @tldraw/sync @tldraw/sync-core drizzle-orm postgres nanoid ws`
+  `docs/`, `.claude/`, `.gitignore`, `.git/`. *(Done: Next 16.2.7, scaffolded via temp dir, `src/` flattened to root.)*
+- [x] **T0.2 — Install dependencies.**
+  - runtime: `tldraw @tldraw/sync @tldraw/sync-core drizzle-orm postgres nanoid ws` *(+ `zod` per CONVENTIONS)*
   - dev: `drizzle-kit @biomejs/biome vitest @vitejs/plugin-react @testing-library/react happy-dom @playwright/test tsx concurrently @types/ws @types/node`
-- **T0.3 — TypeScript strict.** Ensure `tsconfig.json` has `"strict": true`, `"noUncheckedIndexedAccess": true`, `"noImplicitOverride": true`; path alias `@/*`.
-- **T0.4 — Tooling configs.** `biome.json` (formatter+linter, see CONVENTIONS), `vitest.config.ts` (happy-dom env, react plugin), `playwright.config.ts` (chromium; webServer boots web+sync), `drizzle.config.ts`.
-- **T0.5 — package.json scripts** (exact contract the hooks/CI depend on):
+- [x] **T0.3 — TypeScript strict.** Ensure `tsconfig.json` has `"strict": true`, `"noUncheckedIndexedAccess": true`, `"noImplicitOverride": true`; path alias `@/*`.
+- [x] **T0.4 — Tooling configs.** `biome.json` (formatter+linter, see CONVENTIONS), `vitest.config.ts` (happy-dom env, react plugin), `playwright.config.ts` (chromium; webServer boots web+sync), `drizzle.config.ts`.
+- [x] **T0.5 — package.json scripts** (exact contract the hooks/CI depend on):
   ```json
   {
     "dev": "concurrently -n web,sync -c blue,magenta \"next dev\" \"npm run dev:sync\"",
@@ -41,10 +41,12 @@ Legend: `→` depends on · `[P]` parallelizable · `AC-x.y` from `docs/PRD.md`.
     "db:seed": "tsx scripts/seed.ts"
   }
   ```
-- **T0.6 — Local Postgres.** `docker-compose.yml` already provides it; `docker compose up -d db`; set `DATABASE_URL` from `.env.example`.
-- **T0.7 — Smoke test.** One trivial Vitest test (`tests/smoke.test.ts`) and one Playwright test that loads `/` and asserts the app renders.
+- [x] **T0.6 — Local Postgres.** `docker-compose.yml` already provides it; `docker compose up -d db`; set `DATABASE_URL` from `.env.example`.
+- [x] **T0.7 — Smoke test.** One trivial Vitest test (`tests/smoke.test.ts`) and one Playwright test that loads `/` and asserts the app renders. *(Also asserts sync `/healthz`.)*
 
 **Exit gate:** `npm run verify` green · `npm run dev` boots web (`:3000`) **and** sync (`:5858`) · `npm run test:e2e` smoke passes · initial commit on a feature branch merged to `main`.
+
+> ✅ **Phase 0 complete** (merged to `main`): `verify` green, `npm run dev` boots both processes, Playwright smoke green.
 
 ---
 
