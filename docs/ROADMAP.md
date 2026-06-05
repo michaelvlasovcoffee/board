@@ -61,6 +61,8 @@ Legend: `→` depends on · `[P]` parallelizable · `AC-x.y` from `docs/PRD.md`.
 
 **Exit gate:** AC-1.* + AC-6.1 covered by Vitest (logic) + integration tests (API against a test DB) + a Playwright create/list/delete flow. `verify` green.
 
+> ✅ **Phase 1 complete** (merged to `main`). `verify` green (typecheck + Biome + Vitest 111 pass / 14 DB-gated-skip); with `DATABASE_URL` 125 Vitest pass (live-Postgres CRUD, FK cascade, scoped list, open-order); `test:e2e` 9 pass (create/list/rename/delete UI flow, capability isolation, 404 view). Two adversarial `/review` passes run; all confirmed findings fixed (capability-URL leak → client-scoped known boards, ADR-0008; AC-1.2 open-ordering via `touchBoardOpened`).
+
 ---
 
 ## Phase 2 — Canvas (single-player) + persistence  → Phase 1
