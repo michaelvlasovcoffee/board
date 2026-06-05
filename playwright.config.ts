@@ -1,0 +1,43 @@
+import { defineConfig, devices } from "@playwright/test";
+
+// Playwright drives the heavy tests: realtime multiplayer (two browser contexts), presence,
+// persistence, and async Server Components — the things Vitest cannot cover (CONVENTIONS §5).
+// The webServer array boots BOTH processes the architecture requires: the Next.js web app
+// (:3000) and the persistent tldraw sync server (:5858).
+const WEB_PORT = Number(process.env.PORT ?? 3000);
+const SYNC_PORT = Number(process.env.SYNC_PORT ?? 5858);
+const BASE_URL = `http://localhost:${WEB_PORT}`;
+
+export default defineConfig({
+  testDir: "./e2e",
+  fullyParallel: false,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  workers: 1,
+  reporter: process.env.CI ? "list" : [["list"]],
+  timeout: 30_000,
+  expect: { timeout: 5_000 },
+  use: {
+    baseURL: BASE_URL,
+    trace: "on-first-retry",
+  },
+  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  webServer: [
+    {
+      command: "next dev",
+      url: BASE_URL,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+    {
+      command: "npm run start:sync",
+      url: `http://localhost:${SYNC_PORT}/healthz`,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  ],
+});
