@@ -55,10 +55,4 @@ describe("lib/db client surface", () => {
     expect(typeof mod.db.update).toBe("function");
     expect(typeof mod.db.delete).toBe("function");
   });
-
-  it("re-exports the schema tables for convenience", async () => {
-    const mod = await import("@/lib/db");
-    expect(mod.boards).toBeDefined();
-    expect(mod.boardSnapshots).toBeDefined();
-  });
 });

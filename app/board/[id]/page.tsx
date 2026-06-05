@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import { RegisterKnownBoard } from "@/components/RegisterKnownBoard";
 import { boardIdSchema } from "@/lib/boards/schema";
 import { getBoard } from "@/lib/boards/service";
 import { db } from "@/lib/db";
@@ -38,8 +39,11 @@ export default async function BoardPage({ params }: BoardPageProps): Promise<Rea
 
   // T2.1: replace this placeholder with the 'use client' <BoardCanvas board={board} /> and the
   // last_opened_at update (ARCHITECTURE §5.1 step 1). T1.5 only proves the board exists.
+  // <RegisterKnownBoard> records this id in the visitor's known-boards list (AC-1.2, ADR-0008) so an
+  // opened (e.g. shared-link) board shows up in their /boards afterwards.
   return (
     <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 p-8">
+      <RegisterKnownBoard id={board.id} />
       <h1 className="text-3xl font-bold tracking-tight">{board.name}</h1>
       <p className="text-foreground/60">The canvas for this board arrives in Phase 2.</p>
     </main>

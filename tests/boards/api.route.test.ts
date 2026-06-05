@@ -14,13 +14,13 @@ import type { Board } from "@/lib/db/schema";
 // parseJsonBody catch->{} fallback) from the database entirely (ADR-0004 two-layer strategy).
 
 const createBoard = vi.fn();
-const listBoards = vi.fn();
+const listBoardsByIds = vi.fn();
 const renameBoard = vi.fn();
 const deleteBoard = vi.fn();
 
 vi.mock("@/lib/boards/service", () => ({
   createBoard: (...args: unknown[]) => createBoard(...args),
-  listBoards: (...args: unknown[]) => listBoards(...args),
+  listBoardsByIds: (...args: unknown[]) => listBoardsByIds(...args),
   renameBoard: (...args: unknown[]) => renameBoard(...args),
   deleteBoard: (...args: unknown[]) => deleteBoard(...args),
 }));
@@ -130,30 +130,49 @@ describe("POST /api/boards (AC-1.1)", () => {
   });
 });
 
-describe("GET /api/boards (AC-1.2)", () => {
-  it("returns 200 with the board list from the service", async () => {
+describe("GET /api/boards (AC-1.2 — scoped to the caller's known ids)", () => {
+  function getRequest(query = ""): Request {
+    return new Request(`http://test/api/boards${query}`, { method: "GET" });
+  }
+
+  it("returns 200 with metadata for ONLY the requested known ids", async () => {
     const rows = [
       sampleBoard({ id: "aaaaaaaaaaaaaaaaaaaaa", name: "first" }),
       sampleBoard({ id: "bbbbbbbbbbbbbbbbbbbbb", name: "second" }),
     ];
-    listBoards.mockResolvedValue(rows);
+    listBoardsByIds.mockResolvedValue(rows);
 
-    const res = await GET();
+    const res = await GET(getRequest("?ids=aaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbb"));
 
     expect(res.status).toBe(200);
     const json = (await res.json()) as Board[];
-    expect(json).toHaveLength(2);
     expect(json.map((b) => b.id)).toEqual(["aaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbb"]);
-    expect(listBoards).toHaveBeenCalledTimes(1);
+    // The handler forwards exactly the requested ids to the SCOPED service function.
+    expect(listBoardsByIds).toHaveBeenCalledTimes(1);
+    expect(listBoardsByIds.mock.calls[0]?.[1]).toEqual([
+      "aaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbbbbbbb",
+    ]);
   });
 
-  it("returns 200 with an empty array when there are no boards", async () => {
-    listBoards.mockResolvedValue([]);
+  it("returns 200 with [] and queries with NO ids when the ids param is absent (no global dump)", async () => {
+    listBoardsByIds.mockResolvedValue([]);
 
-    const res = await GET();
+    const res = await GET(getRequest());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
+    // Critical (ADR-0008): a missing ids param must scope to [], never list every board.
+    expect(listBoardsByIds.mock.calls[0]?.[1]).toEqual([]);
+  });
+
+  it("drops malformed ids and dedupes before querying (NFR-4)", async () => {
+    listBoardsByIds.mockResolvedValue([]);
+
+    await GET(getRequest("?ids=aaaaaaaaaaaaaaaaaaaaa,short,!!!bad!!!,aaaaaaaaaaaaaaaaaaaaa"));
+
+    // Only the one well-formed id survives, deduped.
+    expect(listBoardsByIds.mock.calls[0]?.[1]).toEqual(["aaaaaaaaaaaaaaaaaaaaa"]);
   });
 });
 

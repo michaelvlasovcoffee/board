@@ -21,6 +21,12 @@ function jsonRequest(url: string, method: string, body?: unknown): Request {
   });
 }
 
+// GET is SCOPED by ?ids= (ADR-0008) — a list request must name the ids it wants to see.
+function getRequest(ids: string[]): Request {
+  const query = ids.length ? `?ids=${ids.join(",")}` : "";
+  return new Request(`http://test/api/boards${query}`, { method: "GET" });
+}
+
 // Track ids created during the run so we can guarantee cleanup even on failure.
 const createdIds = new Set<string>();
 
@@ -56,7 +62,7 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
     expect(board.name).toBe("Untitled board");
   });
 
-  it("GET /api/boards lists boards most-recently-opened first (AC-1.2)", async () => {
+  it("GET /api/boards lists requested boards most-recently-opened first (AC-1.2)", async () => {
     // Older board: opened in the past.
     const older = await POST(jsonRequest("http://test/api/boards", "POST", { name: "older" }));
     const olderBoard = (await older.json()) as Board;
@@ -73,7 +79,7 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
       .where(eq(boards.id, olderBoard.id));
     await db.update(boards).set({ lastOpenedAt: new Date() }).where(eq(boards.id, newerBoard.id));
 
-    const res = await GET();
+    const res = await GET(getRequest([olderBoard.id, newerBoard.id]));
     expect(res.status).toBe(200);
     const list = (await res.json()) as Board[];
     const olderIdx = list.findIndex((b) => b.id === olderBoard.id);
@@ -84,7 +90,28 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
     expect(newerIdx).toBeLessThan(olderIdx);
   });
 
-  it("GET orders never-opened boards by updated_at via COALESCE (MRU fallback)", async () => {
+  it("GET is SCOPED: returns only requested ids, and [] for no ids (capability isolation, ADR-0008)", async () => {
+    const mine = await POST(jsonRequest("http://test/api/boards", "POST", { name: "mine" }));
+    const myBoard = (await mine.json()) as Board;
+    createdIds.add(myBoard.id);
+    const other = await POST(
+      jsonRequest("http://test/api/boards", "POST", { name: "someone-else" }),
+    );
+    const otherBoard = (await other.json()) as Board;
+    createdIds.add(otherBoard.id);
+
+    // Asking only for MY id must not reveal the other board, even though it exists in the table.
+    const scoped = (await (await GET(getRequest([myBoard.id]))).json()) as Board[];
+    expect(scoped.map((b) => b.id)).toEqual([myBoard.id]);
+    expect(scoped.find((b) => b.id === otherBoard.id)).toBeUndefined();
+
+    // No ids -> empty list, NEVER a global dump of every board.
+    const unscoped = (await (await GET(getRequest([]))).json()) as Board[];
+    expect(unscoped).toEqual([]);
+  });
+
+  it("GET orders never-opened boards by created_at; renaming does NOT reorder them (MRU fallback)", async () => {
+    // boardA created first, boardB second -> B is the more recent by created_at.
     const a = await POST(jsonRequest("http://test/api/boards", "POST", { name: "a" }));
     const boardA = (await a.json()) as Board;
     createdIds.add(boardA.id);
@@ -92,14 +119,25 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
     const boardB = (await b.json()) as Board;
     createdIds.add(boardB.id);
 
-    // Neither opened; boardA bumped to be most recently updated.
-    await db.update(boards).set({ updatedAt: new Date() }).where(eq(boards.id, boardA.id));
+    const ids = [boardA.id, boardB.id];
+    const before = (await (await GET(getRequest(ids))).json()) as Board[];
+    // Never opened -> ordered by created_at DESC -> newer (B) first.
+    expect(before.findIndex((x) => x.id === boardB.id)).toBeLessThan(
+      before.findIndex((x) => x.id === boardA.id),
+    );
 
-    const res = await GET();
-    const list = (await res.json()) as Board[];
-    const idxA = list.findIndex((x) => x.id === boardA.id);
-    const idxB = list.findIndex((x) => x.id === boardB.id);
-    expect(idxA).toBeLessThan(idxB);
+    // Renaming the OLDER board bumps updated_at but must NOT float it above B (review minors #1/#2):
+    // MRU falls back to created_at, not updated_at.
+    await PATCH(
+      jsonRequest(`http://test/api/boards/${boardA.id}`, "PATCH", { name: "a-renamed" }),
+      {
+        params: Promise.resolve({ id: boardA.id }),
+      },
+    );
+    const after = (await (await GET(getRequest(ids))).json()) as Board[];
+    expect(after.findIndex((x) => x.id === boardB.id)).toBeLessThan(
+      after.findIndex((x) => x.id === boardA.id),
+    );
   });
 
   it("PATCH /api/boards/[id] renames and a later GET reflects it (AC-1.3)", async () => {
@@ -118,7 +156,7 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
       new Date(board.updatedAt).getTime(),
     );
 
-    const listRes = await GET();
+    const listRes = await GET(getRequest([board.id]));
     const list = (await listRes.json()) as Board[];
     expect(list.find((x) => x.id === board.id)?.name).toBe("after");
   });
@@ -174,8 +212,8 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
       .where(eq(boardSnapshots.boardId, board.id));
     expect(remainingSnapshots).toHaveLength(0);
 
-    // A subsequent GET no longer lists it.
-    const listRes = await GET();
+    // A subsequent GET (even explicitly asking for it) no longer lists it.
+    const listRes = await GET(getRequest([board.id]));
     const list = (await listRes.json()) as Board[];
     expect(list.find((x) => x.id === board.id)).toBeUndefined();
   });

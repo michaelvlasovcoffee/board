@@ -1,4 +1,4 @@
-import { desc, eq, sql } from "drizzle-orm";
+import { desc, eq, inArray, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { newBoardId } from "@/lib/boards/schema";
 import type * as schema from "@/lib/db/schema";
@@ -38,16 +38,31 @@ export async function getBoard(db: BoardsDb, id: string): Promise<Board | undefi
   return row;
 }
 
+// Most-recently-opened-first ordering (AC-1.2). Never-opened boards have a NULL last_opened_at, so
+// we fall back to created_at — NOT updated_at — so that renaming a never-opened board (which bumps
+// updated_at) does NOT reorder the list as if it had been opened (ADR-0008; review minors #1/#2).
+const MRU_ORDER = desc(sql`coalesce(${boards.lastOpenedAt}, ${boards.createdAt})`);
+
 /**
- * List boards most-recently-opened first (AC-1.2). Never-opened boards have a NULL last_opened_at,
- * so we order by COALESCE(last_opened_at, updated_at) DESC — opened boards float by open time,
- * never-opened boards fall back to recency rather than sinking to the bottom.
+ * List ALL boards most-recently-opened first. NOT exposed via the public API or the /boards page —
+ * that would leak every capability-URL id (ADR-0008). Retained for server-side/admin/seed/test use;
+ * the user-facing list uses {@link listBoardsByIds} scoped to the client's known ids.
  */
 export async function listBoards(db: BoardsDb): Promise<Board[]> {
-  return db
-    .select()
-    .from(boards)
-    .orderBy(desc(sql`coalesce(${boards.lastOpenedAt}, ${boards.updatedAt})`));
+  return db.select().from(boards).orderBy(MRU_ORDER);
+}
+
+/**
+ * List metadata for a specific set of board ids, most-recently-opened first (AC-1.2). This is the
+ * user-facing list: the /boards page passes the client's KNOWN board ids (lib/boards/known.ts) so a
+ * caller only ever sees boards it already holds the capability for. Unknown ids are silently ignored
+ * (a stale local id simply doesn't appear). An empty `ids` returns `[]` (never "all boards").
+ */
+export async function listBoardsByIds(db: BoardsDb, ids: string[]): Promise<Board[]> {
+  if (ids.length === 0) {
+    return [];
+  }
+  return db.select().from(boards).where(inArray(boards.id, ids)).orderBy(MRU_ORDER);
 }
 
 /**
@@ -61,7 +76,9 @@ export async function renameBoard(
 ): Promise<Board | undefined> {
   const [row] = await db
     .update(boards)
-    .set({ name, updatedAt: new Date() })
+    // Use the DB clock (sql`now()`) so create and rename stamp updated_at from the same source
+    // (review minor #1). Ordering uses created_at, so this bump never reorders the MRU list.
+    .set({ name, updatedAt: sql`now()` })
     .where(eq(boards.id, id))
     .returning();
   return row;

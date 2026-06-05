@@ -2,14 +2,15 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { addKnownBoardId } from "@/lib/boards/known";
 
-// T1.3 — the ONLY interactive piece of /boards (AC-1.1). A 'use client' button that POSTs to the
-// existing /api/boards endpoint (empty body → 'Untitled board' default), reads the 201 board, and
-// client-navigates to /board/{id}. It MUST talk to the server only over fetch — never import
-// lib/db or the service — to keep the server-only/DB boundary intact (NFR-4, CONVENTIONS §4).
+// T1.3 — the "New board" action (AC-1.1). A 'use client' button that POSTs to the /api/boards
+// endpoint (empty body → 'Untitled board' default), reads the 201 board, RECORDS it as a known board
+// for this browser (so it appears in the scoped /boards list — AC-1.2, ADR-0008), and
+// client-navigates to /board/{id}. It MUST talk to the server only over fetch — never import lib/db
+// or the service — to keep the server-only/DB boundary intact (NFR-4, CONVENTIONS §4).
 //
-// Creation is a POST (not a navigation/GET): the API only mutates on POST, giving baseline
-// same-origin CSRF safety for the MVP.
+// Creation is a POST (not a navigation/GET): the API only mutates on POST.
 
 type CreatedBoard = { id: string };
 
@@ -31,6 +32,9 @@ export function NewBoardButton() {
         throw new Error(`create failed (${res.status})`);
       }
       const board = (await res.json()) as CreatedBoard;
+      // Record the board as known to THIS browser before navigating, so it shows in the scoped
+      // /boards list on return (capability-URL model: the client tracks its own boards, ADR-0008).
+      addKnownBoardId(board.id);
       router.push(`/board/${board.id}`);
     } catch {
       setError("Could not create a board. Please try again.");

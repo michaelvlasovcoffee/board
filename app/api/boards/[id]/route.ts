@@ -6,9 +6,7 @@ import { db } from "@/lib/db";
 // T1.2 — Boards API item route. Thin adapter over the db-injectable service. Validates the [id]
 // param (malformed -> 400) and the body, maps a missing row to 404, and returns the right status
 // for each verb (PATCH -> 200 updated board, DELETE -> 204). ARCHITECTURE §2 metadata path.
-
-// Always run dynamically: per-request DB mutation, never prerendered.
-export const dynamic = "force-dynamic";
+// (No GET handler here, so no `dynamic`/caching directive is needed — PATCH/DELETE are never cached.)
 
 // Next.js 16 App Router: dynamic route params are async.
 type RouteContext = { params: Promise<{ id: string }> };

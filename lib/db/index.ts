@@ -27,15 +27,10 @@ function getDb(): Db {
 }
 
 // Lazy proxy: exposes the full Drizzle query surface, but only constructs the real client (and
-// thus connects) when a property is actually read/called.
+// thus connects) when a property is actually read/called. Drizzle is used via property access
+// (db.select/insert/update/delete), so only the `get` trap is needed.
 export const db = new Proxy({} as Db, {
   get(_target, prop, receiver) {
     return Reflect.get(getDb(), prop, receiver);
   },
-  has(_target, prop) {
-    return Reflect.has(getDb(), prop);
-  },
 }) as Db;
-
-export type { Board, BoardSnapshot, NewBoard, NewBoardSnapshot } from "./schema";
-export { boardSnapshots, boards } from "./schema";

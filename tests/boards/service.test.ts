@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { createBoard, deleteBoard, getBoard, listBoards, renameBoard } from "@/lib/boards/service";
+import {
+  createBoard,
+  deleteBoard,
+  getBoard,
+  listBoards,
+  listBoardsByIds,
+  renameBoard,
+} from "@/lib/boards/service";
 import type { Board } from "@/lib/db/schema";
 
 // T1.2 — service logic with a MOCKED db handle. Always runs in `npm run verify` (no DB).
@@ -53,7 +60,7 @@ describe("createBoard", () => {
 });
 
 describe("listBoards", () => {
-  it("selects boards ordered most-recently-opened first (COALESCE(last_opened_at, updated_at) DESC)", async () => {
+  it("selects boards ordered most-recently-opened first (COALESCE(last_opened_at, created_at) DESC)", async () => {
     const rows = [sampleBoard({ id: "aaaaaaaaaaaaaaaaaaaaa" })];
     const orderBy = vi.fn().mockResolvedValue(rows);
     const from = vi.fn().mockReturnValue({ orderBy });
@@ -65,9 +72,39 @@ describe("listBoards", () => {
     expect(select).toHaveBeenCalledTimes(1);
     expect(from).toHaveBeenCalledTimes(1);
     expect(orderBy).toHaveBeenCalledTimes(1);
-    // The ordering argument must be present (intent: MRU-first). Its SQL is asserted concretely
-    // in the integration test.
+    // The ordering argument must be present (intent: MRU-first). Its concrete SQL (the COALESCE
+    // fallback to created_at, and DESC order) is asserted end-to-end in the integration test.
     expect(orderBy.mock.calls[0]?.[0]).toBeDefined();
+    expect(result).toBe(rows);
+  });
+});
+
+describe("listBoardsByIds", () => {
+  it("returns [] WITHOUT querying when ids is empty (never 'all boards')", async () => {
+    const select = vi.fn();
+    const db = { select } as unknown as Parameters<typeof listBoardsByIds>[0];
+
+    const result = await listBoardsByIds(db, []);
+
+    expect(result).toEqual([]);
+    // Critical: an empty id set must not fall through to a global SELECT (capability leak, ADR-0008).
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("filters by the given ids (WHERE id IN …) and orders MRU-first", async () => {
+    const rows = [sampleBoard({ id: "aaaaaaaaaaaaaaaaaaaaa" })];
+    const orderBy = vi.fn().mockResolvedValue(rows);
+    const where = vi.fn().mockReturnValue({ orderBy });
+    const from = vi.fn().mockReturnValue({ where });
+    const select = vi.fn().mockReturnValue({ from });
+    const db = { select } as unknown as Parameters<typeof listBoardsByIds>[0];
+
+    const result = await listBoardsByIds(db, ["aaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbb"]);
+
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(where).toHaveBeenCalledTimes(1); // an id filter is applied (not a global select)
+    expect(where.mock.calls[0]?.[0]).toBeDefined();
+    expect(orderBy).toHaveBeenCalledTimes(1);
     expect(result).toBe(rows);
   });
 });
@@ -83,9 +120,10 @@ describe("renameBoard", () => {
 
     const result = await renameBoard(db, "abcdefghijklmnopqrstu", "New name");
 
-    const setArg = set.mock.calls[0]?.[0] as { name: string; updatedAt: Date };
+    const setArg = set.mock.calls[0]?.[0] as { name: string; updatedAt: unknown };
     expect(setArg.name).toBe("New name");
-    expect(setArg.updatedAt).toBeInstanceOf(Date);
+    // updated_at is bumped from the DB clock (sql`now()`), so it's a SQL expression, not a JS Date.
+    expect(setArg.updatedAt).toBeDefined();
     expect(result).toBe(updated);
   });
 
