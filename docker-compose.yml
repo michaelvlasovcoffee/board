@@ -1,0 +1,20 @@
+# Local PostgreSQL for Board. Start with: docker compose up -d db
+# Data is stored in ./pgdata (gitignored). Stop with: docker compose down
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: board-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: board
+      POSTGRES_PASSWORD: board
+      POSTGRES_DB: board
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U board -d board"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

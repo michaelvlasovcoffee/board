@@ -1,0 +1,126 @@
+# Board — Roadmap (Tasks)
+
+> The *tasks* artifact: the build plan as **agent-sized, independently verifiable** units.
+> Each task names the PRD acceptance criteria it satisfies and the **verification command**
+> that proves it. `[P]` = parallel-safe within its phase. **Do not advance a phase until its
+> exit gate is green.** Work one feature branch per task; the commit is gated by `npm run verify`.
+
+Legend: `→` depends on · `[P]` parallelizable · `AC-x.y` from `docs/PRD.md`.
+
+---
+
+## Phase 0 — Bootstrap & green baseline
+*Goal: a runnable two-process skeleton with a green `npm run verify` to protect from here on.*
+
+- **T0.1 — Scaffold Next.js app.** `npx create-next-app@latest . --typescript --app --tailwind --eslint=false --use-npm`.
+  If it refuses on the non-empty dir, scaffold in a temp dir and move files up, **preserving**
+  `docs/`, `.claude/`, `.gitignore`, `.git/`.
+- **T0.2 — Install dependencies.**
+  - runtime: `tldraw @tldraw/sync @tldraw/sync-core drizzle-orm postgres nanoid ws`
+  - dev: `drizzle-kit @biomejs/biome vitest @vitejs/plugin-react @testing-library/react happy-dom @playwright/test tsx concurrently @types/ws @types/node`
+- **T0.3 — TypeScript strict.** Ensure `tsconfig.json` has `"strict": true`, `"noUncheckedIndexedAccess": true`, `"noImplicitOverride": true`; path alias `@/*`.
+- **T0.4 — Tooling configs.** `biome.json` (formatter+linter, see CONVENTIONS), `vitest.config.ts` (happy-dom env, react plugin), `playwright.config.ts` (chromium; webServer boots web+sync), `drizzle.config.ts`.
+- **T0.5 — package.json scripts** (exact contract the hooks/CI depend on):
+  ```json
+  {
+    "dev": "concurrently -n web,sync -c blue,magenta \"next dev\" \"npm run dev:sync\"",
+    "dev:sync": "tsx watch server/sync-server.ts",
+    "build": "next build",
+    "start:sync": "tsx server/sync-server.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "verify": "npm run typecheck && npm run lint && npm run test",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio",
+    "db:seed": "tsx scripts/seed.ts"
+  }
+  ```
+- **T0.6 — Local Postgres.** `docker-compose.yml` already provides it; `docker compose up -d db`; set `DATABASE_URL` from `.env.example`.
+- **T0.7 — Smoke test.** One trivial Vitest test (`tests/smoke.test.ts`) and one Playwright test that loads `/` and asserts the app renders.
+
+**Exit gate:** `npm run verify` green · `npm run dev` boots web (`:3000`) **and** sync (`:5858`) · `npm run test:e2e` smoke passes · initial commit on a feature branch merged to `main`.
+
+---
+
+## Phase 1 — Data layer & boards CRUD  → Phase 0
+*Goal: persist board metadata; create/list/rename/delete; local identity.*
+
+- **T1.1 — Drizzle schema & client** (`boards`, `board_snapshots` per ARCHITECTURE §4) + first migration (`npm run db:generate && npm run db:migrate`).
+- **T1.2 — Boards API** (`app/api/boards/...`): `POST` create (nanoid id), `GET` list, `PATCH` rename, `DELETE`. → T1.1. *AC-1.1–1.4*
+- **T1.3 [P] — Board list UI** (`/boards`): Server Component lists boards; "New board" → create → navigate. → T1.2. *AC-1.1, 1.2*
+- **T1.4 [P] — Local identity** (`lib/identity.ts`): generate/persist `{id,name,color}`; editable. *AC-6.1*
+- **T1.5 — 404 view** for unknown board id. *AC-1.5*
+
+**Exit gate:** AC-1.* + AC-6.1 covered by Vitest (logic) + integration tests (API against a test DB) + a Playwright create/list/delete flow. `verify` green.
+
+---
+
+## Phase 2 — Canvas (single-player) + persistence  → Phase 1
+*Goal: a working tldraw canvas on a board, state durably persisted to Postgres.*
+
+- **T2.1 — Board page + `<BoardCanvas>`** (`app/board/[id]`, `'use client'`): render `<Tldraw>`; local editing works. *AC-2.1–2.3*
+- **T2.2 — Sync server skeleton** (`server/sync-server.ts`): `ws` server, `TLSocketRoom` per id, `/connect/:id`, `/healthz`. → verify tldraw sync API live.
+- **T2.3 — Persistence adapter** (`server/persistence.ts`): `loadSnapshot`/`saveSnapshot` (jsonb) via Drizzle; debounced save on change; load on room init. → T1.1, T2.2. *AC-5.1, 5.3*
+- **T2.4 — Connect one client** end-to-end: `useSync` ↔ sync server; edits persist; reload restores. *AC-5.3, 5.4*
+
+**Exit gate:** single-client persistence E2E passes (edit → reload → restored; edit → restart processes → restored). `verify` green.
+
+---
+
+## Phase 3 — Real-time multiplayer sync  → Phase 2
+*Goal: many clients per board, conflict-free, resilient.*
+
+- **T3.1 — Multi-client room**: broadcast diffs to all sockets; conflict-free convergence. *AC-3.1, 3.2*
+- **T3.2 — Reconnect + status**: auto-reconnect; buffer local changes; "reconnecting" UI; resync on reconnect. *AC-3.3, 3.4*
+
+**Exit gate:** Playwright **two-context** suite: user A's shape appears for user B < 200 ms; concurrent edits converge; forced disconnect recovers without loss. `verify` green.
+
+---
+
+## Phase 4 — Presence & live cursors  → Phase 3
+*Goal: see who's here and where.*
+
+- **T4.1 — Live cursors** (name + color) broadcast & rendered for peers. *AC-4.1*
+- **T4.2 [P] — Presence list** of active collaborators; join/leave updates. *AC-4.2*
+- **T4.3 [P] — (nice-to-have) peer selection bounds.** *AC-4.3*
+
+**Exit gate:** two-context E2E asserts cursor propagation and presence join/leave. `verify` green.
+
+---
+
+## Phase 5 — Hardening & polish  → Phase 4
+*Goal: meet the NFRs; close edge cases.*
+
+- **T5.1 — Sync security**: validate board id + existence on connect; bound message/snapshot size; per-IP connection rate limit. *NFR-4*
+- **T5.2 — Last-user-leave persist** + room eviction. *AC-5.2*
+- **T5.3 [P] — Observability**: structured logs (connect/disconnect/persist/errors); `/healthz`. *NFR-6*
+- **T5.4 [P] — App chrome a11y + error states** (board not found, share link, rename dialog). *NFR-7, AC-6.2*
+
+**Exit gate:** NFR checks pass; restart-persistence E2E (AC-5.4) and full E2E suite green. `verify` green.
+
+---
+
+## Phase 6 — Release readiness  → Phase 5
+*Goal: the MVP is demonstrably done.*
+
+- **T6.1 — Docs**: README run/usage + split-deploy notes (web vs sync vs db).
+- **T6.2 — Full adversarial review** (`/code-review` and/or the `review` workflow) on the cumulative diff; fix findings.
+- **T6.3 — Perf sanity** against NFR-1/2 (latency, ≥10 concurrent).
+
+**Exit gate:** **PRD §6 Definition of Done** fully met.
+
+---
+
+## How the agent should run a task
+1. `git switch -c feat/<task-id>-<slug>`; read the task + its AC + ARCHITECTURE section.
+2. **Write the failing test first** (Vitest or Playwright) expressing the AC.
+3. Implement the smallest change to pass it; keep edits local-first.
+4. `npm run verify` (and `npm run test:e2e` for realtime/UI tasks) until green.
+5. Commit (the quality gate runs `verify` automatically); open/merge to `main`.
+6. Update `docs/ROADMAP.md` checkboxes and record any decision as a new `docs/decisions/ADR`.
