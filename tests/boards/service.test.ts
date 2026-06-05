@@ -3,9 +3,9 @@ import {
   createBoard,
   deleteBoard,
   getBoard,
-  listBoards,
   listBoardsByIds,
   renameBoard,
+  touchBoardOpened,
 } from "@/lib/boards/service";
 import type { Board } from "@/lib/db/schema";
 
@@ -56,26 +56,6 @@ describe("createBoard", () => {
 
     const insertedValues = values.mock.calls[0]?.[0] as { id: string; name?: string };
     expect(insertedValues.name).toBe("Roadmap");
-  });
-});
-
-describe("listBoards", () => {
-  it("selects boards ordered most-recently-opened first (COALESCE(last_opened_at, created_at) DESC)", async () => {
-    const rows = [sampleBoard({ id: "aaaaaaaaaaaaaaaaaaaaa" })];
-    const orderBy = vi.fn().mockResolvedValue(rows);
-    const from = vi.fn().mockReturnValue({ orderBy });
-    const select = vi.fn().mockReturnValue({ from });
-    const db = { select } as unknown as Parameters<typeof listBoards>[0];
-
-    const result = await listBoards(db);
-
-    expect(select).toHaveBeenCalledTimes(1);
-    expect(from).toHaveBeenCalledTimes(1);
-    expect(orderBy).toHaveBeenCalledTimes(1);
-    // The ordering argument must be present (intent: MRU-first). Its concrete SQL (the COALESCE
-    // fallback to created_at, and DESC order) is asserted end-to-end in the integration test.
-    expect(orderBy.mock.calls[0]?.[0]).toBeDefined();
-    expect(result).toBe(rows);
   });
 });
 
@@ -136,6 +116,24 @@ describe("renameBoard", () => {
 
     const result = await renameBoard(db, "abcdefghijklmnopqrstu", "New name");
     expect(result).toBeUndefined();
+  });
+});
+
+describe("touchBoardOpened", () => {
+  it("updates last_opened_at (DB clock) for the given id", async () => {
+    const where = vi.fn().mockResolvedValue(undefined);
+    const set = vi.fn().mockReturnValue({ where });
+    const update = vi.fn().mockReturnValue({ set });
+    const db = { update } as unknown as Parameters<typeof touchBoardOpened>[0];
+
+    await touchBoardOpened(db, "abcdefghijklmnopqrstu");
+
+    expect(update).toHaveBeenCalledTimes(1);
+    const setArg = set.mock.calls[0]?.[0] as { lastOpenedAt: unknown };
+    // Stamped from sql`now()` (a SQL expression), not a JS Date.
+    expect(setArg.lastOpenedAt).toBeDefined();
+    expect(where).toHaveBeenCalledTimes(1);
+    expect(where.mock.calls[0]?.[0]).toBeDefined(); // filtered by id, not a blanket update
   });
 });
 

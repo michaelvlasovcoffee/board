@@ -4,8 +4,8 @@ import { type APIRequestContext, expect, type Page, test } from "@playwright/tes
 // Playwright-only). The list is SCOPED to this browser's known board ids (capability-URL model,
 // ADR-0008), so these tests seed/relying-on localStorage rather than a global directory. Covers:
 //   AC-1.1  New board → create + navigate to /board/{id}, then it appears in MY list.
-//   AC-1.2  /boards lists ONLY my known boards, most-recently-(created/opened) first — a board I
-//           don't know about is NOT shown (capability isolation: the global-leak fix).
+//   AC-1.2  /boards lists ONLY my known boards, most-recently-OPENED first (with a real last-opened
+//           time) — a board I don't know about is NOT shown (capability isolation: the global-leak fix).
 //   AC-1.3  Rename via the list UI persists and is reflected.
 //   AC-1.4  Delete via the list UI removes the row AND the board (subsequent visit → 404).
 //
@@ -43,38 +43,55 @@ test.afterEach(async ({ request }) => {
   createdIds.clear();
 });
 
-test("AC-1.2 — /boards lists ONLY my known boards, most-recent first; unknown boards are hidden", async ({
+test("AC-1.2 — /boards lists known boards most-recently-OPENED first with a last-opened time; unknown boards hidden", async ({
   page,
   request,
 }) => {
   const stamp = Date.now();
-  const olderName = `e2e-older-${stamp}`;
-  const newerName = `e2e-newer-${stamp}`;
+  const nameA = `e2e-a-${stamp}`;
+  const nameB = `e2e-b-${stamp}`;
   const secretName = `e2e-secret-${stamp}`;
+  const idA = await createBoard(request, nameA);
+  const idB = await createBoard(request, nameB);
+  await createBoard(request, secretName); // exists in the DB, but I never open/know it
 
-  // Older created first, newer second (newer has the later created_at → sorts first as the MRU
-  // fallback). `secret` exists in the DB but is NOT in my known list.
-  const olderId = await createBoard(request, olderName);
-  const newerId = await createBoard(request, newerName);
-  await createBoard(request, secretName); // exists, but I don't know it
+  // Opening a board writes last_opened_at AND records it as known (RegisterKnownBoard). Open A, then
+  // B — so B is the most-recently-opened.
+  await page.goto(`/board/${idA}`);
+  await expect(page.getByRole("heading", { name: nameA })).toBeVisible();
+  await page.goto(`/board/${idB}`);
+  await expect(page.getByRole("heading", { name: nameB })).toBeVisible();
 
-  await seedKnownAndOpen(page, [newerId, olderId]);
+  // The order returned by evaluateAll is DOM order (topmost first). "b" = B's row, "a" = A's row.
+  const orderOf = () =>
+    page
+      .getByRole("link", { name: new RegExp(`e2e-(a|b)-${stamp}`) })
+      .evaluateAll(
+        (els, bName) => els.map((el) => ((el.textContent ?? "").includes(bName) ? "b" : "a")),
+        nameB,
+      );
 
-  const older = page.getByRole("link", { name: new RegExp(olderName) });
-  const newer = page.getByRole("link", { name: new RegExp(newerName) });
-  await expect(newer).toBeVisible(); // waits for the client fetch+render
-  await expect(older).toBeVisible();
-  await expect(newer).toContainText(/never opened|opened/i);
+  await page.goto("/boards");
+  const a = page.getByRole("link", { name: new RegExp(nameA) });
+  const b = page.getByRole("link", { name: new RegExp(nameB) });
+  await expect(b).toBeVisible();
+  await expect(a).toBeVisible();
 
-  // Capability isolation (the global-leak fix): a board I don't know about must NOT appear, even
-  // though it exists in the same table.
+  // An opened board shows a REAL "Opened …" time, not "Never opened" (AC-1.2 "with last-opened time").
+  await expect(b).toContainText(/opened/i);
+  await expect(b).not.toContainText(/never opened/i);
+
+  // Capability isolation: a board I never opened/know is absent even though it exists in the table.
   await expect(page.getByRole("link", { name: new RegExp(secretName) })).toHaveCount(0);
 
-  // MRU order: most-recently-created (newer) appears before older.
-  const positions = await page
-    .getByRole("link", { name: new RegExp(`e2e-(older|newer)-${stamp}`) })
-    .evaluateAll((els) => els.map((el) => ((el.textContent ?? "").includes("newer") ? "n" : "o")));
-  expect(positions.indexOf("n")).toBeLessThan(positions.indexOf("o"));
+  // Most-recently-opened first: B (opened last) is the topmost row.
+  expect((await orderOf())[0]).toBe("b");
+
+  // Re-open A → it becomes most-recently-opened and floats to the top (true open-time order).
+  await page.goto(`/board/${idA}`);
+  await page.goto("/boards");
+  await expect(page.getByRole("link", { name: new RegExp(nameA) })).toBeVisible();
+  expect((await orderOf())[0]).toBe("a");
 });
 
 test("AC-1.1 — 'New board' creates a board, navigates to /board/{id}, and it then appears in my list", async ({
@@ -122,6 +139,10 @@ test("AC-1.3 — renaming a board from the list persists and is reflected", asyn
   // …and persisted: a fresh load still shows the new name.
   await page.goto("/boards");
   await expect(page.getByRole("link", { name: new RegExp(after) })).toBeVisible();
+
+  // …and reflected in the board header too (AC-1.3 "reflect it in the board list and the board header").
+  await page.goto(`/board/${id}`);
+  await expect(page.getByRole("heading", { name: after })).toBeVisible();
 });
 
 test("AC-1.4 — deleting a board from the list removes it and the board returns 404 afterward", async ({

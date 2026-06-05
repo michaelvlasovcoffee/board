@@ -7,11 +7,11 @@ import { db } from "@/lib/db";
 // Request, Zod-validate, call the db-injectable service, shape the JSON Response + status code.
 //
 // Security note (MVP): the app has NO ambient credentials — no auth, no cookies, no sessions
-// (capability-URL model, ARCHITECTURE §6). Classic CSRF abuses a victim's ambient credentials, so it
-// is not exploitable here: a forged cross-site request carries nothing it couldn't already send. The
-// real secret is the unguessable board id itself (NFR-4), which is why GET below is SCOPED to ids the
-// caller already holds rather than dumping the whole table. Explicit same-origin/Origin enforcement
-// on mutations is deferred to Phase 5 / NFR-4 (T5.1).
+// (capability-URL model, ARCHITECTURE §6). Classic CSRF rides a victim's ambient credentials, so it
+// has little to abuse here: a forged cross-site request carries nothing it couldn't already send, and
+// the real secret is the unguessable board id (NFR-4) — which is why GET below is SCOPED to ids the
+// caller already holds rather than dumping the whole table. Explicit Origin/same-site enforcement on
+// the mutating routes is still deferred to Phase 5 / NFR-4 (T5.1).
 
 // Always run dynamically: this route reads/writes the database per request, never prerendered.
 export const dynamic = "force-dynamic";

@@ -113,7 +113,12 @@ function BoardRow({ board, now, onRename, onDelete }: RowHandlers & { board: Boa
             <button
               type="button"
               data-testid="rename-button"
-              onClick={() => setEditing(true)}
+              onClick={() => {
+                // Reset the field to the current name each time the editor opens, so a previous
+                // failed/abandoned edit doesn't leave a stale value in the input.
+                setName(board.name);
+                setEditing(true);
+              }}
               className="text-sm text-foreground/70 hover:text-foreground"
             >
               Rename
@@ -152,7 +157,13 @@ function DeleteControl({ onConfirm }: { onConfirm: () => void | Promise<void> })
         disabled={busy}
         onClick={async () => {
           setBusy(true);
-          await onConfirm();
+          try {
+            await onConfirm();
+          } finally {
+            // Always clear busy. On success the row unmounts (harmless); on failure this keeps the
+            // Yes/No buttons usable so the user can retry or cancel instead of deadlocking.
+            setBusy(false);
+          }
         }}
         className="font-medium text-red-600 hover:text-red-700"
       >

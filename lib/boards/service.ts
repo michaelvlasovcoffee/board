@@ -38,31 +38,34 @@ export async function getBoard(db: BoardsDb, id: string): Promise<Board | undefi
   return row;
 }
 
-// Most-recently-opened-first ordering (AC-1.2). Never-opened boards have a NULL last_opened_at, so
-// we fall back to created_at — NOT updated_at — so that renaming a never-opened board (which bumps
-// updated_at) does NOT reorder the list as if it had been opened (ADR-0008; review minors #1/#2).
+// Most-recently-opened-first ordering (AC-1.2). last_opened_at is written by touchBoardOpened on
+// every open, so opened boards sort by open time; never-opened boards fall back to created_at — NOT
+// updated_at — so that renaming a never-opened board (which bumps updated_at) does NOT reorder it as
+// if it had been opened (ADR-0008; review minors #1/#2).
 const MRU_ORDER = desc(sql`coalesce(${boards.lastOpenedAt}, ${boards.createdAt})`);
-
-/**
- * List ALL boards most-recently-opened first. NOT exposed via the public API or the /boards page —
- * that would leak every capability-URL id (ADR-0008). Retained for server-side/admin/seed/test use;
- * the user-facing list uses {@link listBoardsByIds} scoped to the client's known ids.
- */
-export async function listBoards(db: BoardsDb): Promise<Board[]> {
-  return db.select().from(boards).orderBy(MRU_ORDER);
-}
 
 /**
  * List metadata for a specific set of board ids, most-recently-opened first (AC-1.2). This is the
  * user-facing list: the /boards page passes the client's KNOWN board ids (lib/boards/known.ts) so a
- * caller only ever sees boards it already holds the capability for. Unknown ids are silently ignored
- * (a stale local id simply doesn't appear). An empty `ids` returns `[]` (never "all boards").
+ * caller only ever sees boards it already holds the capability for (ADR-0008 — there is deliberately
+ * NO "list all boards" function/endpoint, which would leak every capability id). Unknown ids are
+ * silently ignored (a stale local id simply doesn't appear). An empty `ids` returns `[]`.
  */
 export async function listBoardsByIds(db: BoardsDb, ids: string[]): Promise<Board[]> {
   if (ids.length === 0) {
     return [];
   }
   return db.select().from(boards).where(inArray(boards.id, ids)).orderBy(MRU_ORDER);
+}
+
+/**
+ * Mark a board as opened NOW (AC-1.2 "most-recently-opened first"; ARCHITECTURE §5.1 step 1). Sets
+ * last_opened_at from the DB clock so the board floats to the top of the opener's list and its row
+ * shows a real "Opened …" time. Called by the board page when a board is successfully opened. No-op
+ * for an unknown id. Idempotent.
+ */
+export async function touchBoardOpened(db: BoardsDb, id: string): Promise<void> {
+  await db.update(boards).set({ lastOpenedAt: sql`now()` }).where(eq(boards.id, id));
 }
 
 /**

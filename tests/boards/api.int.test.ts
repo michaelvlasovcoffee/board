@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, describe, expect, it } from "vitest";
 import { DELETE, PATCH } from "@/app/api/boards/[id]/route";
 import { GET, POST } from "@/app/api/boards/route";
-import { getBoard } from "@/lib/boards/service";
+import { getBoard, touchBoardOpened } from "@/lib/boards/service";
 import { db } from "@/lib/db";
 import type { Board } from "@/lib/db/schema";
 import { boardSnapshots, boards } from "@/lib/db/schema";
@@ -137,6 +137,34 @@ describe.skipIf(!hasDb)("Boards API integration (live Postgres)", () => {
     const after = (await (await GET(getRequest(ids))).json()) as Board[];
     expect(after.findIndex((x) => x.id === boardB.id)).toBeLessThan(
       after.findIndex((x) => x.id === boardA.id),
+    );
+  });
+
+  it("touchBoardOpened sets last_opened_at and makes the board sort most-recently-opened first (AC-1.2)", async () => {
+    const a = await POST(jsonRequest("http://test/api/boards", "POST", { name: "open-a" }));
+    const boardA = (await a.json()) as Board;
+    createdIds.add(boardA.id);
+    const b = await POST(jsonRequest("http://test/api/boards", "POST", { name: "open-b" }));
+    const boardB = (await b.json()) as Board;
+    createdIds.add(boardB.id);
+
+    const ids = [boardA.id, boardB.id];
+
+    // Open A, then B — B is now the most-recently-opened.
+    await touchBoardOpened(db, boardA.id);
+    await touchBoardOpened(db, boardB.id);
+    expect((await getBoard(db, boardB.id))?.lastOpenedAt).toBeTruthy(); // the write happened
+
+    const afterBOpen = (await (await GET(getRequest(ids))).json()) as Board[];
+    expect(afterBOpen.findIndex((x) => x.id === boardB.id)).toBeLessThan(
+      afterBOpen.findIndex((x) => x.id === boardA.id),
+    );
+
+    // Re-open A — it now floats above B (true open-time ordering, not creation order).
+    await touchBoardOpened(db, boardA.id);
+    const afterAReopen = (await (await GET(getRequest(ids))).json()) as Board[];
+    expect(afterAReopen.findIndex((x) => x.id === boardA.id)).toBeLessThan(
+      afterAReopen.findIndex((x) => x.id === boardB.id),
     );
   });
 

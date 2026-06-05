@@ -16,9 +16,11 @@ import { boardIdSchema } from "@/lib/boards/schema";
 // Versioned key so a future shape change is a clean key bump, not an in-place migration.
 export const KNOWN_STORAGE_KEY = "board:known:v1";
 
-// Bound the list so a hostile or runaway client can't write an unbounded value (NFR-4). Generous
-// for the MVP; oldest entries beyond the cap are dropped (the list is most-recently-touched first).
-const MAX_KNOWN = 500;
+// Bound the list so a hostile or runaway client can't write an unbounded value (NFR-4). Kept equal
+// to the API's per-request id cap (MAX_LIST_IDS in app/api/boards/route.ts) so the whole known list
+// always fits in ONE list request — no board is silently dropped from /boards. Oldest entries beyond
+// the cap are evicted (the list is most-recently-touched first); their capability links still work.
+const MAX_KNOWN = 200;
 
 // A stored value is an array of well-formed board ids (same shape as a real board id).
 const knownListSchema = z.array(boardIdSchema);

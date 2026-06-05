@@ -1,18 +1,16 @@
 import { notFound } from "next/navigation";
 import { RegisterKnownBoard } from "@/components/RegisterKnownBoard";
 import { boardIdSchema } from "@/lib/boards/schema";
-import { getBoard } from "@/lib/boards/service";
+import { getBoard, touchBoardOpened } from "@/lib/boards/service";
 import { db } from "@/lib/db";
 
-// T1.5 — the board route's existence-check + 404 path (AC-1.5; ARCHITECTURE §5.1 step 1). An async
-// Server Component that loads board metadata via Drizzle and, when the board is missing, calls
-// notFound() — Next renders the route-scoped not-found.tsx 'board not found' view with HTTP 404,
-// rather than crashing. SERVER-ONLY (imports lib/db); it must never become a Client Component.
+// T1.5 — the board route's existence-check + 404 path (AC-1.5) AND the open flow (ARCHITECTURE
+// §5.1 step 1). An async Server Component that loads board metadata via Drizzle and, when the board
+// is missing, calls notFound() — Next renders the route-scoped not-found.tsx 'board not found' view
+// with HTTP 404 rather than crashing. SERVER-ONLY (imports lib/db); never a Client Component.
 //
-// SCOPE: this is the FIRST time app/board/[id]/page.tsx exists. T1.5 owns ONLY the existence check
-// + 404 branch; the happy path renders a minimal placeholder. T2.1 replaces that placeholder with
-// the 'use client' <BoardCanvas> (and adds the last_opened_at update of §5.1 step 1), keeping this
-// notFound() guard.
+// SCOPE: T2.1 replaces the placeholder body with the 'use client' <BoardCanvas>, keeping this
+// existence guard AND the last_opened_at update that makes the /boards list truly MRU (AC-1.2).
 
 // Per-request DB read: never prerender/cache (mirrors app/boards/page.tsx and the API routes).
 export const dynamic = "force-dynamic";
@@ -37,8 +35,12 @@ export default async function BoardPage({ params }: BoardPageProps): Promise<Rea
     notFound();
   }
 
-  // T2.1: replace this placeholder with the 'use client' <BoardCanvas board={board} /> and the
-  // last_opened_at update (ARCHITECTURE §5.1 step 1). T1.5 only proves the board exists.
+  // Open flow (ARCHITECTURE §5.1 step 1): stamp last_opened_at NOW so this board floats to the top
+  // of the opener's /boards list and its row shows a real "Opened …" time (AC-1.2 "most-recently-
+  // opened first ... with last-opened time"). Server-side write on the metadata path.
+  await touchBoardOpened(db, board.id);
+
+  // T2.1: replace this placeholder with the 'use client' <BoardCanvas board={board} />.
   // <RegisterKnownBoard> records this id in the visitor's known-boards list (AC-1.2, ADR-0008) so an
   // opened (e.g. shared-link) board shows up in their /boards afterwards.
   return (
