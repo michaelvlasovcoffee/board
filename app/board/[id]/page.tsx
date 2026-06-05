@@ -1,0 +1,47 @@
+import { notFound } from "next/navigation";
+import { boardIdSchema } from "@/lib/boards/schema";
+import { getBoard } from "@/lib/boards/service";
+import { db } from "@/lib/db";
+
+// T1.5 — the board route's existence-check + 404 path (AC-1.5; ARCHITECTURE §5.1 step 1). An async
+// Server Component that loads board metadata via Drizzle and, when the board is missing, calls
+// notFound() — Next renders the route-scoped not-found.tsx 'board not found' view with HTTP 404,
+// rather than crashing. SERVER-ONLY (imports lib/db); it must never become a Client Component.
+//
+// SCOPE: this is the FIRST time app/board/[id]/page.tsx exists. T1.5 owns ONLY the existence check
+// + 404 branch; the happy path renders a minimal placeholder. T2.1 replaces that placeholder with
+// the 'use client' <BoardCanvas> (and adds the last_opened_at update of §5.1 step 1), keeping this
+// notFound() guard.
+
+// Per-request DB read: never prerender/cache (mirrors app/boards/page.tsx and the API routes).
+export const dynamic = "force-dynamic";
+
+// Next.js 16 App Router: dynamic route params are async.
+type BoardPageProps = { params: Promise<{ id: string }> };
+
+export default async function BoardPage({ params }: BoardPageProps): Promise<React.ReactElement> {
+  const { id } = await params;
+
+  // Both a malformed id (fails boardIdSchema) and a well-formed-but-unknown id resolve to the SAME
+  // 'board not found' view — a human visiting a bad URL should see the not-found page, not the
+  // API's raw 400. Short-circuit malformed ids before any DB query (cheap), mirroring the API route
+  // (app/api/boards/[id]/route.ts) which rejects malformed ids before querying.
+  const parsed = boardIdSchema.safeParse(id);
+  if (!parsed.success) {
+    notFound();
+  }
+
+  const board = await getBoard(db, parsed.data);
+  if (!board) {
+    notFound();
+  }
+
+  // T2.1: replace this placeholder with the 'use client' <BoardCanvas board={board} /> and the
+  // last_opened_at update (ARCHITECTURE §5.1 step 1). T1.5 only proves the board exists.
+  return (
+    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 p-8">
+      <h1 className="text-3xl font-bold tracking-tight">{board.name}</h1>
+      <p className="text-foreground/60">The canvas for this board arrives in Phase 2.</p>
+    </main>
+  );
+}
