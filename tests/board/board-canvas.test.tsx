@@ -28,12 +28,31 @@ const useSyncCalls: Array<Record<string, unknown>> = [];
 // this through to <Tldraw store={…}> so the canvas reads/writes the synced store, never a local one.
 const SYNC_STORE = { __sentinel: "sync-store" } as const;
 
+// What the mocked useSync returns this render. Default is a healthy synced+online store; the
+// reconnect-status cases (T3.2) override it to drive the offline / loading / error branches. Reset
+// in beforeEach so cases don't bleed into one another.
+type MockStore =
+  | { status: "synced-remote"; connectionStatus: "online" | "offline"; store: typeof SYNC_STORE }
+  | { status: "loading" }
+  | { status: "error"; error: Error };
+let mockStore: MockStore = {
+  status: "synced-remote",
+  connectionStatus: "online",
+  store: SYNC_STORE,
+};
+
 vi.mock("tldraw/tldraw.css", () => ({}));
 
 vi.mock("tldraw", () => ({
   // A lightweight stand-in: records props and renders a marker so the test can assert mount count.
+  // It mirrors the real <TldrawEditor> store-status handling that matters here: when handed an
+  // `{ status: 'error' }` store it THROWS store.error during render (tldraw's TldrawEditor does
+  // `case 'error': throw store.error`). This lets the tests prove BoardCanvas never hands an error
+  // store to <Tldraw> (which, with no error boundary, would crash the whole board route).
   Tldraw: (props: Record<string, unknown>) => {
     tldrawCalls.push(props);
+    const store = props.store as { status?: string; error?: unknown } | undefined;
+    if (store?.status === "error") throw store.error;
     return <div data-testid="tldraw-mock" />;
   },
   setUserPreferences: (user: { id: string; name?: string | null; color?: string | null }) => {
@@ -46,7 +65,7 @@ vi.mock("tldraw", () => ({
 vi.mock("@tldraw/sync", () => ({
   useSync: (opts: Record<string, unknown>) => {
     useSyncCalls.push(opts);
-    return { status: "synced-remote", connectionStatus: "online", store: SYNC_STORE };
+    return mockStore;
   },
 }));
 
@@ -66,6 +85,8 @@ beforeEach(() => {
   tldrawCalls.length = 0;
   setUserPreferencesCalls.length = 0;
   useSyncCalls.length = 0;
+  // Default: a healthy synced+online store. Reconnect-status cases override per-test.
+  mockStore = { status: "synced-remote", connectionStatus: "online", store: SYNC_STORE };
   // The component reads NEXT_PUBLIC_SYNC_URL to build the connect URI.
   vi.stubEnv("NEXT_PUBLIC_SYNC_URL", SYNC_BASE);
   window.localStorage.clear();
@@ -115,5 +136,57 @@ describe("BoardCanvas", () => {
         color: IDENTITY.color,
       }),
     );
+  });
+
+  // T3.2 — the "reconnecting" status (AC-3.4). The auto-reconnect + local-change buffering + resync
+  // are provided by tldraw's TLSyncClient inside useSync (ADR-0013); the only NEW app code is this
+  // badge, driven by the store's `connectionStatus` (on the synced-remote variant) and the initial
+  // `status === 'loading'`. The wiring contract: show while offline/loading, hide when online/synced.
+
+  it("does NOT show the reconnecting status while the store is synced AND online", () => {
+    mockStore = { status: "synced-remote", connectionStatus: "online", store: SYNC_STORE };
+    render(<BoardCanvas boardId={BOARD_ID} />);
+    expect(screen.queryByTestId("reconnecting-status")).not.toBeInTheDocument();
+    expect(screen.queryByText(/reconnecting/i)).not.toBeInTheDocument();
+  });
+
+  it("shows the reconnecting status when the (already-synced) store's connection drops to offline", () => {
+    // A drop on an already-synced store keeps status === 'synced-remote' but flips connectionStatus to
+    // 'offline' while tldraw auto-reconnects — the badge MUST key off connectionStatus, not just status.
+    mockStore = { status: "synced-remote", connectionStatus: "offline", store: SYNC_STORE };
+    render(<BoardCanvas boardId={BOARD_ID} />);
+    expect(screen.getByTestId("reconnecting-status")).toBeInTheDocument();
+  });
+
+  it("shows the reconnecting status during the initial 'loading' connect AND keeps <Tldraw> mounted", () => {
+    // While loading there is no store yet; the badge must still render. Crucially the canvas must stay
+    // mounted across connect/drop so tldraw's TLSyncClient keeps buffering local changes (AC-3.3) — so
+    // <Tldraw> is rendered in EVERY state, never conditionally swapped out.
+    mockStore = { status: "loading" };
+    render(<BoardCanvas boardId={BOARD_ID} />);
+    expect(screen.getByTestId("reconnecting-status")).toBeInTheDocument();
+    expect(screen.getByTestId("tldraw-mock")).toBeInTheDocument();
+    expect(tldrawCalls).toHaveLength(1);
+  });
+
+  // T3.2 review fix — the `error` store status (AC-3.4 disconnection class). useSync produces
+  // `{ status: 'error', error }` on any FATAL sync close (NOT_FOUND, FORBIDDEN, NOT_AUTHENTICATED,
+  // RATE_LIMITED, …). The client is then disconnected, so AC-3.4 ("surface a visible status WHILE a
+  // client is disconnected") applies. Critically, <Tldraw> THROWS store.error during render for an
+  // error store, so BoardCanvas must NOT hand it through — it must render its own visible state.
+
+  it("does NOT mount <Tldraw> with an error store (it would throw store.error and crash the route)", () => {
+    mockStore = { status: "error", error: new Error("fatal sync close") };
+    // If BoardCanvas (re)passes the error store to <Tldraw>, the mock rethrows store.error and this
+    // render call throws — exactly the route crash the review flagged. It must not.
+    expect(() => render(<BoardCanvas boardId={BOARD_ID} />)).not.toThrow();
+  });
+
+  it("surfaces a visible error status when the sync store is in the 'error' state (a disconnection class, AC-3.4)", () => {
+    mockStore = { status: "error", error: new Error("fatal sync close") };
+    render(<BoardCanvas boardId={BOARD_ID} />);
+    expect(screen.getByTestId("sync-error-status")).toBeInTheDocument();
+    // The error state is NOT a transient "reconnecting" — that badge must not be shown for it.
+    expect(screen.queryByTestId("reconnecting-status")).not.toBeInTheDocument();
   });
 });

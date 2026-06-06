@@ -46,11 +46,44 @@ declare global {
 // effect, never during render: identity is read from localStorage, unavailable during SSR, so reading
 // it at render time would risk a hydration mismatch. useSync's default user store is backed by these
 // same localStorage user preferences, so the identity is also what gets broadcast.
+//
+// RECONNECT + STATUS (T3.2, AC-3.3/3.4): auto-reconnect, buffering of un-acknowledged local changes,
+// and resync-on-reconnect are ALL provided by tldraw's TLSyncClient inside `useSync` — there is no app
+// code to write for that (ADR-0013). The web app's ONLY job is to SURFACE a "reconnecting" status
+// (AC-3.4): we render an always-mounted overlay badge while the store is connecting (`status ===
+// 'loading'`) or its live connection has dropped (`status === 'synced-remote' && connectionStatus ===
+// 'offline'`, which is what a mid-session WS drop looks like while tldraw auto-reconnects), and clear
+// it once the store is synced AND online. The badge is an OVERLAY over a continuously-mounted <Tldraw>,
+// never a conditional that unmounts it: unmounting <Tldraw> would destroy the in-memory TLSyncClient
+// and its un-acked-change buffer, breaking AC-3.3. So the canvas stays mounted in every recoverable state.
+//
+// FATAL SYNC ERROR (`status === 'error'`): useSync emits `{ status: 'error', error }` on any
+// NON-recoverable close — NOT_FOUND, FORBIDDEN, NOT_AUTHENTICATED, RATE_LIMITED, or any other fatal
+// sync error (@tldraw/sync useSync). This is its OWN disconnection class: the client is disconnected
+// and will NOT auto-reconnect, so AC-3.4's "surface a visible status while disconnected" still applies —
+// but it is terminal, not a transient "reconnecting" blip, so it gets a distinct, non-transient error
+// banner. Crucially we must NOT hand an error store to <Tldraw>: TldrawEditor does
+// `case 'error': throw store.error` DURING RENDER, and with no error boundary on this route that throw
+// crashes the whole board page. So for the error state we render the banner INSTEAD of <Tldraw>. As
+// defense-in-depth, app/board/[id]/error.tsx is a route error boundary so any unexpected render throw
+// degrades to a recoverable error view rather than a blank/dev-overlay crash.
 
 export type BoardCanvasProps = {
   /** The board id; also the sync room id (its `/connect/:id` route on the sync server). */
   boardId: string;
 };
+
+// Whether to surface the transient "reconnecting" badge for the current sync-store state (AC-3.4).
+// True while the store is doing its initial connect (`loading`) or a live connection has dropped
+// (`synced-remote` + `connectionStatus: 'offline'`); false once synced AND online. The terminal
+// `error` state is NOT a transient reconnect — it's handled upstream with its own banner before this
+// runs, so it correctly falls through to `false` here. Narrowing on the discriminated union keeps this
+// type-safe with no `any` — `connectionStatus` only exists on the `synced-remote` variant.
+function isReconnecting(store: TLStoreWithStatus): boolean {
+  if (store.status === "loading") return true;
+  if (store.status === "synced-remote") return store.connectionStatus === "offline";
+  return false;
+}
 
 export function BoardCanvas({ boardId }: BoardCanvasProps): React.ReactElement {
   // Resolve and apply identity on the client only (localStorage is browser-only) and post-mount, so
@@ -75,10 +108,36 @@ export function BoardCanvas({ boardId }: BoardCanvasProps): React.ReactElement {
   // room cold-loads the board's last Postgres snapshot, so this is how reload/restart restore state.
   const store: TLStoreWithStatus = useSync({ uri, assets: inlineBase64AssetStore });
 
+  // FATAL sync error (terminal disconnection): render a visible error banner INSTEAD of <Tldraw>.
+  // Passing an error store to <Tldraw> makes TldrawEditor throw store.error during render, which —
+  // with no error boundary — would crash the route. This satisfies AC-3.4 for the non-recoverable
+  // disconnection class (the client is disconnected; surface a visible status) without that crash.
+  if (store.status === "error") {
+    return (
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 p-8 text-center">
+        <div
+          data-testid="sync-error-status"
+          role="alert"
+          className="max-w-md rounded-lg border border-red-500/30 bg-red-500/10 px-6 py-5"
+        >
+          <p className="font-semibold text-lg">Lost connection to this board</p>
+          <p className="mt-1 text-foreground/70 text-sm">
+            We couldn't sync your changes with the server. Reload the page to try again.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   // tldraw measures its parent and its own `.tl-container` fills it. A percentage height (`h-full`)
   // would resolve to 0 here because the flex cell's height is flex-derived, not an explicitly set
   // length — so we pin the wrapper to fill its `relative` parent with `absolute inset-0`, giving
   // tldraw a concrete box to render into (the board page provides the positioned full-viewport cell).
+  //
+  // <Tldraw> is rendered for every RECOVERABLE store state here (loading/synced), so the TLSyncClient —
+  // and its buffer of un-acked local changes — survives a connection drop (AC-3.3). The reconnecting
+  // badge is a sibling OVERLAY, shown only while reconnecting/connecting (AC-3.4).
+  const reconnecting = isReconnecting(store);
   return (
     <div className="absolute inset-0">
       <Tldraw
@@ -87,6 +146,15 @@ export function BoardCanvas({ boardId }: BoardCanvasProps): React.ReactElement {
           window.__boardEditor = editor;
         }}
       />
+      {reconnecting ? (
+        <output
+          data-testid="reconnecting-status"
+          aria-live="polite"
+          className="absolute top-2 left-1/2 z-50 -translate-x-1/2 rounded-full bg-amber-500 px-3 py-1 text-sm font-medium text-white shadow"
+        >
+          Reconnecting…
+        </output>
+      ) : null}
     </div>
   );
 }

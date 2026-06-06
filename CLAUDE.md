@@ -53,5 +53,7 @@ Full criteria: `docs/CONVENTIONS.md` §9 and `docs/PRD.md` §6.
 | Multi-agent SDLC workflows | `.claude/workflows/` (`/sdlc`, `/build-feature`, `/review`) |
 
 ## Status
-Pre-bootstrap. The repo currently contains specs + the autonomy harness only.
-**First task: ROADMAP Phase 0** (scaffold + green `npm run verify`). Start there.
+Phases 0–3 complete (merged to `main`). Two-process app runs; boards CRUD + local identity; the canvas
+is backed by the `useSync` store (sync server is the only Postgres writer); single-client persistence,
+multi-client convergence, and reconnect-without-loss are all proven by Playwright. `verify` green;
+`test:e2e` green. **Next task: ROADMAP Phase 4 — T4.1 (live cursors).**
