@@ -78,13 +78,15 @@ so the same gate is unwarranted there.
   - **The mutation outcome is independent of a forged request `Cookie`** (status + service call
     identical with the forged cookie present) — proves there is no ambient credential to *ride*. The
     day someone adds cookie-based authz, this goes RED and forces the Origin question to be reopened.
-  - We deliberately do **not** assert an `Origin` accept/reject: `Origin` is a Fetch *forbidden
-    header name* that the test environment's (happy-dom) `Request` **strips when it is supplied via the
-    constructor's `headers` init**, so an `Origin`-based assertion would be a FALSE gate (passing
-    whether or not the route checked Origin). This false-gate pitfall was caught during T6.2 (an
-    initial `Origin`-based assertion passed even with an `Origin`-reject injected) and is recorded here
-    so it is not reintroduced.
-  - **Important happy-dom subtlety (corrected in the T6.2 fix):** `Cookie` is a forbidden header name
+  - **`Origin`-independence is also asserted** (POST + PATCH): a forged cross-site `Origin` set via
+    `headers.set("origin", …)` is observable to the handler, and the mutation outcome is unchanged — so
+    a route that added a same-site/Origin gate would turn these RED. (CORRECTION, Phase 6 review: an
+    earlier draft of this ADR claimed an `Origin` assertion was impossible because happy-dom "strips"
+    Origin. That is only true for the CONSTRUCTOR `headers` init path; `headers.set(…)` after
+    construction is **retained and observable** — the *exact same* mechanism already used for the forged
+    `Cookie`. The original draft's "false gate" experiment had set Origin via the constructor init, which
+    is why it appeared untestable. Origin-independence is now covered, and the rationale corrected.)
+  - **Important happy-dom subtlety:** `Cookie` (and `Origin`) is a forbidden header name
     *too*, so it is stripped by the same constructor path — an early version of the cookie-independence
     tests passed the cookie via the `Request` `headers` init and was therefore the **same vacuous
     false gate** (the cookie never reached the handler; the test could not go RED on a cookie-riding

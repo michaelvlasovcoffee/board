@@ -312,13 +312,15 @@ describe("DELETE /api/boards/[id] (AC-1.4)", () => {
 //      is the entire premise of "safe by construction". The day someone adds a session cookie, these
 //      go RED and force the Origin-check question to be reopened (proven a real gate: a route that
 //      sets a cookie fails them).
-//   2. The mutation's outcome is INDEPENDENT of any request `Cookie` — supplying a forged cookie header
-//      that the handler CAN observe changes neither the status nor the service call, so there is
-//      provably no ambient credential to RIDE either. (We intentionally do NOT assert an `Origin`
-//      reject/accept: `Origin` is a Fetch "forbidden header name" the test environment's Request
-//      strips, so such an assertion would be a FALSE gate — it would pass whether or not the route
-//      checked Origin. The cookie-independence + no-Set-Cookie pair is the honest, robust form of the
-//      same guarantee — see the cookieBearingRequest note below for why the cookie reaches the handler.)
+//   2. The mutation's outcome is INDEPENDENT of a forged request `Cookie` AND a forged `Origin` — a
+//      header the handler CAN observe changes neither the status nor the service call, so there is
+//      provably no ambient credential to RIDE, and the routes do not (and need not) gate on Origin.
+//      Both `Cookie` and `Origin` are Fetch "forbidden header names" that happy-dom's Request strips
+//      when passed via the CONSTRUCTOR's `headers` init — BUT `headers.set(name, …)` after construction
+//      IS retained and observable to the handler (verified), so each test below sets the forged header
+//      that way and first asserts it is observable. That makes these REAL gates (a route that branched
+//      on the cookie/Origin would turn them RED), not the false gate a stripped constructor header would
+//      create. (An earlier draft wrongly claimed Origin was untestable; corrected in T6.2 — ADR-0020.)
 describe("mutating /api/boards routes are CSRF-safe by construction (T6.2 / NFR-4, ADR-0020)", () => {
   // A request carrying a forged ambient credential (a Cookie a CSRF attack would rely on a browser to
   // auto-attach). CARE: `Cookie`, like `Origin`, is a Fetch "forbidden header name" that happy-dom's
@@ -334,6 +336,21 @@ describe("mutating /api/boards routes are CSRF-safe by construction (T6.2 / NFR-
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     req.headers.set("cookie", "session=forged-victim-session; csrf=forged");
+    return req;
+  }
+
+  // A request carrying a forged cross-site `Origin` (what a CSRF page would send). Like `Cookie`,
+  // `Origin` is a forbidden header stripped by the Request constructor but RETAINED via headers.set —
+  // so the handler can observe it, making "the route ignores Origin" a REAL gate (a route that added a
+  // same-site/Origin check would branch on this and turn the test RED). This is the coverage the
+  // earlier draft wrongly believed impossible.
+  function originBearingRequest(url: string, method: string, body?: unknown): Request {
+    const req = new Request(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    req.headers.set("origin", "https://evil.example");
     return req;
   }
 
@@ -401,5 +418,34 @@ describe("mutating /api/boards routes are CSRF-safe by construction (T6.2 / NFR-
 
     expect(res.status).toBe(204);
     expect(deleteBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("POST outcome is independent of a forged cross-site Origin (no same-site gate, by design)", async () => {
+    const board = sampleBoard({ name: "origin test" });
+    createBoard.mockResolvedValue(board);
+
+    const request = originBearingRequest("http://test/api/boards", "POST", { name: "origin test" });
+    // Precondition: the forged Origin is genuinely observable to the handler (set via headers.set), so
+    // its indifference is a REAL gate — a route that rejected a cross-site Origin would 403 here.
+    expect(request.headers.get("origin")).toBe("https://evil.example");
+    const res = await POST(request);
+
+    // The route admits it on the validated body alone, exactly as a no-Origin request would: there is
+    // no ambient credential a cross-site page could ride, so an Origin check would buy nothing (ADR-0020).
+    expect(res.status).toBe(201);
+    expect(createBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("PATCH outcome is independent of a forged cross-site Origin", async () => {
+    renameBoard.mockResolvedValue(sampleBoard({ name: "renamed" }));
+
+    const request = originBearingRequest(`http://test/api/boards/${VALID_ID}`, "PATCH", {
+      name: "renamed",
+    });
+    expect(request.headers.get("origin")).toBe("https://evil.example");
+    const res = await PATCH(request, patchContext(VALID_ID));
+
+    expect(res.status).toBe(200);
+    expect(renameBoard).toHaveBeenCalledTimes(1);
   });
 });

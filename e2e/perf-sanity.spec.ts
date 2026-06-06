@@ -17,9 +17,10 @@ import { percentile } from "@/lib/perf";
 //
 //   • NFR-2 (concurrency — a single board supports ≥10 concurrent collaborators): open ONE board in
 //     N≥10 independent browser contexts (each its own ws connection + identity), wait all reach
-//     synced-remote, assert one context's shape converges to ALL the others (conflict-free, no lost
-//     updates), and that /debug/rooms reports the registry serving ONE shared warm room for them all.
-//     This is the genuine NFR-2 correctness property; it's a hard PASS/FAIL gate.
+//     synced-remote, then have ALL N create a shape CONCURRENTLY (N simultaneous writers) and assert
+//     EVERY context converges to the same N-shape set — ≥10 concurrent collaborators editing at once
+//     with no lost updates — and that /debug/rooms reports ONE shared warm room for them all. This is
+//     the genuine NFR-2 correctness property; it's a hard PASS/FAIL gate.
 //
 //   • NFR-1 (latency — remote canvas change visible to peers < 200ms p50 on local network; cursor
 //     updates throttled/coalesced): measure round-trip propagation across K samples. Each sample stamps
@@ -51,9 +52,11 @@ const PROPAGATION_TIMEOUT_MS = 15_000;
 // tldraw editors don't exhaust the single CI machine.
 const CONCURRENT_CLIENTS = 10;
 
-// NFR-1: number of latency round-trip samples to take. Enough for a stable p50/p95 without dragging the
-// spec toward the per-test timeout.
-const LATENCY_SAMPLES = 12;
+// NFR-1: number of latency round-trip samples to take. 20 keeps p50/p95 stable AND makes p95 a GENUINE
+// percentile (nearest-rank rank=ceil(0.95*20)=19 → the 19th of 20, with one sample above it) rather than
+// literally max(samples) — which is what a smaller N (e.g. 12 → rank 12 = max) would mislabel as "p95"
+// (review). Still well under the per-test timeout (each sample is ~tens of ms).
+const LATENCY_SAMPLES = 20;
 
 // NFR-1 SANITY CEILING for p50 round-trip propagation. WELL above the 200ms product target on purpose:
 // we are proving there is no PATHOLOGICAL lag under the dev harness, not certifying the 200ms budget
@@ -270,13 +273,14 @@ test.describe("T6.3 — perf sanity (NFR-1 latency, NFR-2 concurrency)", () => {
       expect(debug.warm).toBe(true);
       expect(debug.size).toBeGreaterThanOrEqual(1);
 
-      // One collaborator creates a shape; ALL N contexts must converge to that same single-shape set
-      // (no lost updates across 10 concurrent peers). The creator is included so we also prove its own
-      // editor holds it.
-      const firstClient = clients[0];
-      if (!firstClient) throw new Error("no clients opened");
-      const shapeId = await createRectangle(firstClient.page);
-      const expected = [String(shapeId)];
+      // ALL N collaborators create a shape CONCURRENTLY (Promise.all → N simultaneous writers, diffs
+      // crossing on the wire), then EVERY context must converge to the SAME N-shape set — the union of
+      // all N concurrently-created ids. This proves the real NFR-2 property: ≥10 concurrent collaborators
+      // editing at once with NO lost updates (not merely one writer fanning out to N readers).
+      const created = await Promise.all(clients.map((c) => createRectangle(c.page)));
+      const expected = created.map(String).sort();
+      // Sanity: N distinct shapes were minted (each context created its own).
+      expect(new Set(expected).size).toBe(CONCURRENT_CLIENTS);
 
       for (const c of clients) {
         await expect
@@ -284,8 +288,8 @@ test.describe("T6.3 — perf sanity (NFR-1 latency, NFR-2 concurrency)", () => {
           .toEqual(expected);
       }
 
-      // Still a single shared warm room for this board after the broadcast fanned out to all N (the
-      // 10 contexts did NOT spawn extra rooms for this id).
+      // Still a single shared warm room for this board after all N writes converged (the 10 contexts did
+      // NOT spawn extra rooms for this id).
       const debugAfter = await roomsDebug(request, id);
       expect(debugAfter.warm).toBe(true);
       expect(debugAfter.size).toBeGreaterThanOrEqual(1);
