@@ -10,6 +10,7 @@ import {
   Tldraw,
 } from "tldraw";
 import "tldraw/tldraw.css";
+import { PresenceList } from "@/components/PresenceList";
 import { getOrCreateIdentity } from "@/lib/identity";
 import { buildSyncConnectUri } from "@/lib/sync-url";
 
@@ -148,7 +149,12 @@ export function BoardCanvas({ boardId }: BoardCanvasProps): React.ReactElement {
         onMount={(editor) => {
           window.__boardEditor = editor;
         }}
-      />
+      >
+        {/* T4.2 — the active-collaborators roster (AC-4.2). Rendered as a CHILD of <Tldraw> so it sits
+            inside the editor context and reads live presence via useEditor()/useValue(); tldraw renders
+            children alongside (not instead of) its default canvas + UI. It updates on peer join/leave. */}
+        <PresenceList />
+      </Tldraw>
       {/* An ALWAYS-MOUNTED polite live region so assistive tech announces connect/disconnect
           transitions (NFR-7): a live region that is inserted/removed wholesale is often NOT announced,
           whereas one that stays in the DOM and only changes its TEXT is. */}
