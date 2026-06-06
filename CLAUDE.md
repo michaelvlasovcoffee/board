@@ -53,7 +53,10 @@ Full criteria: `docs/CONVENTIONS.md` §9 and `docs/PRD.md` §6.
 | Multi-agent SDLC workflows | `.claude/workflows/` (`/sdlc`, `/build-feature`, `/review`) |
 
 ## Status
-Phases 0–3 complete (merged to `main`). Two-process app runs; boards CRUD + local identity; the canvas
-is backed by the `useSync` store (sync server is the only Postgres writer); single-client persistence,
-multi-client convergence, and reconnect-without-loss are all proven by Playwright. `verify` green;
-`test:e2e` green. **Next task: ROADMAP Phase 4 — T4.1 (live cursors).**
+**MVP COMPLETE — Phases 0–6 done & merged to `main`.** PRD §6 Definition of Done is met: `verify` green
+(275 pass / 27 DB-skip; 302 with `DATABASE_URL`), `test:e2e` green (43 pass, 0 flaky — two-context
+multiplayer, reconnect, presence, persistence/restart, security, perf), perf p50 ≈ 32 ms / ≥10 concurrent.
+Boards CRUD + local identity; tldraw canvas backed by the `useSync` store (sync server is the only
+Postgres writer); multiplayer convergence, reconnect-without-loss, live cursors + presence, hardened
+sync handshake, structured logs, a11y + capability-URL share link. See **`docs/RUN-REPORT.md`** for the
+full report and the local run/evaluate steps. Post-MVP work starts from a new PRD entry (deferred items: PRD §7).
