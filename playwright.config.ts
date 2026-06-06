@@ -34,6 +34,9 @@ export default defineConfig({
     {
       command: "npm run start:sync",
       url: `http://localhost:${SYNC_PORT}/healthz`,
+      // SYNC_DEBUG exposes GET /debug/rooms so e2e can assert the live onSessionRemoved -> evict
+      // seam (AC-5.2) after the last socket closes. Test-only; off in dev/prod.
+      env: { SYNC_DEBUG: "1" },
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
       stdout: "pipe",

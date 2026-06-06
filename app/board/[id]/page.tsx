@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import { BoardCanvas } from "@/components/BoardCanvas";
 import { RegisterKnownBoard } from "@/components/RegisterKnownBoard";
 import { boardIdSchema } from "@/lib/boards/schema";
 import { getBoard, touchBoardOpened } from "@/lib/boards/service";
@@ -40,14 +41,20 @@ export default async function BoardPage({ params }: BoardPageProps): Promise<Rea
   // opened first ... with last-opened time"). Server-side write on the metadata path.
   await touchBoardOpened(db, board.id);
 
-  // T2.1: replace this placeholder with the 'use client' <BoardCanvas board={board} />.
+  // The page is a full-viewport flex column: a compact header (board name) over the canvas. The
+  // canvas cell is `flex-1 min-h-0` so tldraw — which fills its positioned parent and would otherwise
+  // collapse to zero height inside a padded/auto-height column — gets the entire remaining viewport.
   // <RegisterKnownBoard> records this id in the visitor's known-boards list (AC-1.2, ADR-0008) so an
   // opened (e.g. shared-link) board shows up in their /boards afterwards.
   return (
-    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 p-8">
+    <main className="flex w-full flex-1 flex-col">
       <RegisterKnownBoard id={board.id} />
-      <h1 className="text-3xl font-bold tracking-tight">{board.name}</h1>
-      <p className="text-foreground/60">The canvas for this board arrives in Phase 2.</p>
+      <header className="flex shrink-0 items-center gap-4 border-foreground/10 border-b px-4 py-3">
+        <h1 className="truncate font-semibold text-xl tracking-tight">{board.name}</h1>
+      </header>
+      <div className="relative min-h-0 flex-1">
+        <BoardCanvas boardId={board.id} />
+      </div>
     </main>
   );
 }
