@@ -137,6 +137,33 @@ Persist must be **debounced** (~1–2 s, AC-5.1) and **always run on eviction** 
 writes are an **upsert** by `board_id` (idempotent). The web app must NEVER write canvas state — only
 the sync server (CONVENTIONS §7).
 
+## Phase 3 — multiplayer + reconnect (AC-3.1/3.2/3.3/3.4)
+
+- **Multi-client broadcast + convergence (T3.1, AC-3.1/3.2) is already provided** by `TLSocketRoom`:
+  it holds the authoritative in-memory document, merges each client's diffs conflict-free, and
+  rebroadcasts to all other sessions. Our `RoomRegistry` returns the SAME room per board id, so every
+  client of a board shares it. So T3.1 needs **no new server logic** — it needs the **two-context
+  Playwright proof**: open the same board in two `browser.newContext()` pages (Alice + Bob), draw in
+  Alice, assert it appears in Bob (poll `window.__boardEditor.getCurrentPageShapeIds().size`), and make
+  concurrent edits in both and assert both converge to the same shape set. Drive via the exposed
+  `__boardEditor` (deterministic), not pointer math. (AC-3.1's "< 200 ms" is NFR-1 perf, sanity-checked
+  in Phase 6 — the Phase 3 *correctness* gate is "appears + converges", with a generous web-first
+  timeout so it isn't CI-flaky.)
+- **Reconnect status (T3.2, AC-3.3/3.4):** `useSync`'s `RemoteTLStoreWithStatus` is a union (verified
+  in `@tldraw/editor`):
+  - `{ status: 'loading' }` — initial connect / resync, no store yet
+  - `{ status: 'synced-remote', connectionStatus: 'online' | 'offline', store }`
+  - `{ status: 'error', error }`
+  tldraw **internally** auto-reconnects and buffers/replays un-acked local changes (AC-3.3) — we don't
+  reimplement that; we **reflect** it. Render a visible **"Reconnecting…"** indicator (AC-3.4) when
+  `status === 'loading'` (after the first sync) OR (`status === 'synced-remote' && connectionStatus ===
+  'offline'`), and CLEAR it when `synced-remote && online`. `<BoardCanvas>` already holds the store —
+  read its status there and render a small fixed-position banner over the canvas; keep passing the
+  store to `<Tldraw>` regardless (tldraw renders the canvas from the last-synced state while offline).
+  E2E (AC-3.4): with two contexts up, force Alice offline (`page.context().setOffline(true)` — or kill
+  the sync server briefly), assert the "Reconnecting…" banner is visible, restore connectivity, assert
+  it clears and a peer edit re-appears (resync without lost local changes).
+
 ## Source of truth
 
 Verified against the installed type definitions on 2026-06-06:
