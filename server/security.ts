@@ -53,14 +53,20 @@ export interface IpRequest {
  * TLS-terminating proxy — ARCHITECTURE §7): otherwise any client could forge XFF and defeat the
  * per-IP limit (ADR-0017, off by default). Returns a stable `"unknown"` sentinel when the address is
  * unavailable so such requests still share one bucket rather than each looking like a new IP.
+ *
+ * XFF anti-spoof (review): each proxy APPENDS the address it received from, so for a SINGLE trusted
+ * proxy the value it added — the real client IP — is the RIGHTMOST entry; the leftmost entries are
+ * whatever the client itself sent and are forgeable. We therefore take the LAST entry, never the
+ * first. `SYNC_TRUST_PROXY` must only be enabled behind exactly one trusted hop that appends XFF
+ * (ADR-0017); with >1 hop, take the (n+1)-th from the end for n trusted hops.
  */
 export function clientIpFromRequest(req: IpRequest, opts: { trustProxy: boolean }): string {
   if (opts.trustProxy) {
     const header = req.headers["x-forwarded-for"];
-    const raw = Array.isArray(header) ? header[0] : header;
-    // XFF is a comma-separated chain; the FIRST entry is the original client (per the proxy).
-    const first = raw?.split(",")[0]?.trim();
-    if (first) return first;
+    const raw = Array.isArray(header) ? header[header.length - 1] : header;
+    const parts = raw?.split(",").map((p) => p.trim()) ?? [];
+    const last = parts.at(-1);
+    if (last) return last;
   }
   return req.socket.remoteAddress ?? "unknown";
 }

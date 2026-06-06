@@ -92,10 +92,20 @@ describe("clientIpFromRequest()", () => {
     );
   });
 
-  it("HONORS the first x-forwarded-for entry only when trustProxy is on (behind a real proxy)", () => {
+  it("HONORS the RIGHTMOST x-forwarded-for entry when trustProxy is on (the IP the trusted proxy appended)", () => {
+    // For a single trusted proxy, the proxy APPENDS the real peer as the last entry. The leftmost
+    // entries are client-supplied and forgeable, so we take the rightmost (anti-spoof).
     expect(
-      clientIpFromRequest(fakeReq("10.0.0.1", "9.9.9.9, 10.0.0.1"), { trustProxy: true }),
-    ).toBe("9.9.9.9");
+      clientIpFromRequest(fakeReq("10.0.0.1", "9.9.9.9, 203.0.113.7"), { trustProxy: true }),
+    ).toBe("203.0.113.7");
+  });
+
+  it("is NOT spoofable via a forged leading x-forwarded-for entry under trustProxy", () => {
+    // A client prepends a fake IP; the trusted proxy appends the REAL one. Taking the rightmost ignores
+    // the forged leading value, so one client can't mint many IPs to defeat the per-IP limit.
+    expect(
+      clientIpFromRequest(fakeReq("10.0.0.1", "1.1.1.1, 198.51.100.23"), { trustProxy: true }),
+    ).toBe("198.51.100.23");
   });
 
   it("falls back to socket.remoteAddress under trustProxy when no XFF header is present", () => {

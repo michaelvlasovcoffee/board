@@ -203,6 +203,12 @@ export function createSnapshotPersister(opts: {
       // SWALLOWED after logging: a transient DB error must never reject the eviction path (T5.2), and
       // `onError` is a side-effect-only logging hook that never alters control flow.
       await runSave().catch((err) => onError?.(err));
+      // Final cancel: a scheduleSave() that arrived DURING the await above would have armed a fresh
+      // debounce timer that nothing else clears — and the caller (room dispose) closes the room right
+      // after flush() resolves, so that stray timer would later fire a save against a CLOSED room. The
+      // real last-leave path never arms it (no edits arrive once the last session is gone), but clearing
+      // here makes flush() leave the persister quiescent regardless of who calls it.
+      clear();
     },
   };
 }

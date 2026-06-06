@@ -133,22 +133,29 @@ function refuse(socket: Duplex, status: number, reason: string): void {
 server.on("upgrade", (req, socket: Duplex, head) => {
   // Guard the whole upgrade: a throw here would otherwise crash the long-lived process.
   try {
-    // Gate 1 — per-IP rate limit (cheapest, abuse-resistant): refuse a flood from one IP before any
-    // further work. Runs first so a connection storm never reaches the Origin check or the DB.
+    // Resolve the client IP up front (for logging on every gate). This does NOT consume rate budget —
+    // only `rateLimiter.tryConnect` (Gate 2) does — so an Origin-rejected attempt costs the victim's
+    // IP nothing.
     const clientIp = clientIpFromRequest(req, { trustProxy: TRUST_PROXY });
-    if (!rateLimiter.tryConnect(clientIp)) {
-      logger.warn("rate_limited", { ip: clientIp });
-      refuse(socket, 429, "Too Many Requests");
-      return;
-    }
 
-    // Gate 2 — Origin allowlist (the cross-site defense). A present-but-disallowed Origin is a cross-
-    // site browser page trying to open a `useSync` socket to someone else's board; refuse it (403).
-    // An absent Origin is non-browser tooling (allowed per ADR-0017). Runs before the DB round-trip.
+    // Gate 1 — Origin allowlist (the cross-site defense; cheap, no DB). A present-but-disallowed Origin
+    // is a cross-site browser page trying to open a `useSync` socket to someone else's board; refuse it
+    // (403). An absent Origin is non-browser tooling (allowed per ADR-0017). Runs BEFORE the rate
+    // limiter (review) so a cross-site/forged flood can't burn the per-IP budget shared by legitimate
+    // same-IP collaborators — only allowed-Origin (or non-browser) attempts count toward the limit.
     const origin = req.headers.origin;
     if (!isOriginAllowed(origin, ALLOWED_ORIGINS)) {
       logger.warn("origin_rejected", { origin: origin ?? null, ip: clientIp });
       refuse(socket, 403, "Forbidden");
+      return;
+    }
+
+    // Gate 2 — per-IP rate limit: refuse a flood from one IP before the DB round-trip (existence). Runs
+    // after Origin so only legitimately-originated attempts are counted; still ahead of the DB so a
+    // same-origin/no-origin connection storm never reaches Postgres.
+    if (!rateLimiter.tryConnect(clientIp)) {
+      logger.warn("rate_limited", { ip: clientIp });
+      refuse(socket, 429, "Too Many Requests");
       return;
     }
 

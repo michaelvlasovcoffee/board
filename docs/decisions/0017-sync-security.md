@@ -21,9 +21,14 @@ handler (`server/sync-server.ts`) validated only the board-id **FORMAT** via `co
 All four predicates live in a new **pure, DB-/ws-free** module `server/security.ts` (plus the
 existence check in `server/rooms.ts`), so the LOGIC is covered by the `npm run verify` Vitest lane and
 the live handshake is proven by Playwright (`e2e/sync-security.spec.ts`, CONVENTIONS §5). The upgrade
-handler wires them in a deliberate ORDER: **rate-limit → Origin → format (existing) → existence →
+handler wires them in a deliberate ORDER: **Origin → rate-limit → format (existing) → existence →
 upgrade**. Rationale: run the cheap, abuse-resistant checks first so a connection flood or a cross-site
-page never reaches the one DB round-trip (existence) — defense AND load protection.
+page never reaches the one DB round-trip (existence) — defense AND load protection. **Origin runs
+BEFORE the rate limiter** (review): both are cheap/no-DB, and putting Origin first means a cross-site
+or forged-Origin flood is rejected (403) WITHOUT consuming the per-IP budget that legitimate same-IP
+collaborators (behind one NAT/egress) share — only allowed-Origin (or non-browser) attempts count
+toward the limit. The client IP is resolved up front for logging but budget is consumed only at the
+rate-limit gate.
 
 ### 1. Board existence (sub-goal A)
 
@@ -91,9 +96,12 @@ not itself counted (a flood does not extend the penalty). Config: `SYNC_RATE_LIM
 `SYNC_RATE_LIMIT_WINDOW_MS` (default 60000).
 
 **Client IP & trusted-proxy stance.** `clientIpFromRequest` defaults to `socket.remoteAddress`. It
-honors `x-forwarded-for` (first entry) **ONLY** when `SYNC_TRUST_PROXY=1` — **off by default**:
-otherwise any client could forge XFF and defeat the per-IP limit. Production behind a TLS-terminating
-proxy (Railway/Render/Fly, ARCHITECTURE §7) sets the flag.
+honors `x-forwarded-for` **ONLY** when `SYNC_TRUST_PROXY=1` — **off by default**: otherwise any client
+could forge XFF and defeat the per-IP limit. When on, it takes the **RIGHTMOST** XFF entry, NOT the
+first (review): each proxy APPENDS the address it received from, so for a single trusted hop the value
+the proxy added — the real client IP — is the last entry, while leftmost entries are client-supplied and
+forgeable. So `SYNC_TRUST_PROXY=1` is only safe behind **exactly one** trusted hop that appends XFF
+(Railway/Render/Fly, ARCHITECTURE §7); for `n` trusted hops you'd take the `(n+1)`-th from the end.
 
 ### 5. Test strategy & the e2e rate-limit window
 

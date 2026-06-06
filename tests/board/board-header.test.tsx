@@ -177,4 +177,17 @@ describe("BoardHeader", () => {
     // A polite live region confirms the copy for screen-reader + sighted users (NFR-7).
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/copied/i));
   });
+
+  it("does NOT announce success when the clipboard write fails (no false confirmation)", async () => {
+    // Clipboard can be unavailable (permissions / insecure context). The catch branch must leave the
+    // live region empty so a screen-reader user is never told a copy succeeded when it didn't.
+    writeText.mockRejectedValue(new Error("clipboard blocked"));
+    renderHeader("Strategy");
+
+    fireEvent.click(screen.getByRole("button", { name: /copy link/i }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    // Give any (incorrect) state update a chance to flush, then assert no "copied" announcement.
+    expect(screen.getByRole("status")).not.toHaveTextContent(/copied/i);
+  });
 });
