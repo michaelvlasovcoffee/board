@@ -6,12 +6,18 @@ import { db } from "@/lib/db";
 // T1.2 — Boards API collection route. Thin adapter (ARCHITECTURE §2: metadata path): parse the
 // Request, Zod-validate, call the db-injectable service, shape the JSON Response + status code.
 //
-// Security note (MVP): the app has NO ambient credentials — no auth, no cookies, no sessions
-// (capability-URL model, ARCHITECTURE §6). Classic CSRF rides a victim's ambient credentials, so it
-// has little to abuse here: a forged cross-site request carries nothing it couldn't already send, and
-// the real secret is the unguessable board id (NFR-4) — which is why GET below is SCOPED to ids the
-// caller already holds rather than dumping the whole table. Explicit Origin/same-site enforcement on
-// the mutating routes is still deferred to Phase 5 / NFR-4 (T5.1).
+// Security note (NFR-4 "API routes are CSRF-safe", RESOLVED in the T6.2 cumulative review — ADR-0020):
+// the app has NO ambient credentials — no auth, no cookies, no sessions (capability-URL model,
+// ARCHITECTURE §6). Classic CSRF rides a victim's ambient credentials a browser auto-attaches
+// cross-site; with none to ride, these mutating routes are CSRF-safe BY CONSTRUCTION — a forged
+// cross-site request carries nothing it couldn't already send, and the real secret is the unguessable
+// board id (NFR-4), which travels only in the URL the holder controls, never in an ambient cookie
+// (which is why GET below is SCOPED to ids the caller already holds rather than dumping the table). An
+// explicit Origin/same-site gate is deliberately NOT added: it would buy nothing (no credential to
+// abuse) while breaking the app's own same-origin fetches. The posture is locked by executable tests
+// (tests/boards/api.route.test.ts — no Set-Cookie + outcome independent of a forged request Cookie the
+// handler can actually observe; confirmed RED-able by injecting a cookie-riding branch); see ADR-0020
+// for the full reasoning and the trade-off vs the WS handshake's Origin allowlist (T5.1/ADR-0017).
 
 // Always run dynamically: this route reads/writes the database per request, never prerendered.
 export const dynamic = "force-dynamic";

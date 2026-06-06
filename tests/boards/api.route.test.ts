@@ -298,3 +298,154 @@ describe("DELETE /api/boards/[id] (AC-1.4)", () => {
     expect(deleteBoard).not.toHaveBeenCalled();
   });
 });
+
+// T6.2 (NFR-4 "API routes are CSRF-safe") — the cumulative-review resolution of the CSRF posture for
+// the MUTATING boards routes (POST/PATCH/DELETE). ADR-0020 records the decision: these routes are
+// CSRF-safe BY CONSTRUCTION, not by an Origin/same-site check, because the app has NO ambient
+// credentials — no auth, no cookies, no sessions (the capability-URL model, ARCHITECTURE §6). Classic
+// CSRF rides a victim's ambient credentials a browser auto-attaches cross-site; with none to ride, a
+// forged cross-site request carries nothing it couldn't already send, and the real secret is the
+// unguessable board id (it never travels in an ambient cookie, only in the URL the holder controls).
+//
+// These tests are the EXECUTABLE form of that decision (so the posture can't silently regress):
+//   1. No mutating route sets a `Set-Cookie` — there is provably no ambient credential to MINT, which
+//      is the entire premise of "safe by construction". The day someone adds a session cookie, these
+//      go RED and force the Origin-check question to be reopened (proven a real gate: a route that
+//      sets a cookie fails them).
+//   2. The mutation's outcome is INDEPENDENT of a forged request `Cookie` AND a forged `Origin` — a
+//      header the handler CAN observe changes neither the status nor the service call, so there is
+//      provably no ambient credential to RIDE, and the routes do not (and need not) gate on Origin.
+//      Both `Cookie` and `Origin` are Fetch "forbidden header names" that happy-dom's Request strips
+//      when passed via the CONSTRUCTOR's `headers` init — BUT `headers.set(name, …)` after construction
+//      IS retained and observable to the handler (verified), so each test below sets the forged header
+//      that way and first asserts it is observable. That makes these REAL gates (a route that branched
+//      on the cookie/Origin would turn them RED), not the false gate a stripped constructor header would
+//      create. (An earlier draft wrongly claimed Origin was untestable; corrected in T6.2 — ADR-0020.)
+describe("mutating /api/boards routes are CSRF-safe by construction (T6.2 / NFR-4, ADR-0020)", () => {
+  // A request carrying a forged ambient credential (a Cookie a CSRF attack would rely on a browser to
+  // auto-attach). CARE: `Cookie`, like `Origin`, is a Fetch "forbidden header name" that happy-dom's
+  // Request strips when passed via the constructor's `headers` init — so we set it AFTER construction
+  // (`headers.set`), which the environment DOES retain (verified: get("cookie") is then non-null). This
+  // makes the cookie genuinely visible to the handler, so an assertion that the route's outcome ignores
+  // it is a REAL gate: a route that branched on the cookie (e.g. returned 403 on `session=`) would
+  // produce a different status and turn these RED. Each test below asserts that precondition first.
+  function cookieBearingRequest(url: string, method: string, body?: unknown): Request {
+    const req = new Request(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    req.headers.set("cookie", "session=forged-victim-session; csrf=forged");
+    return req;
+  }
+
+  // A request carrying a forged cross-site `Origin` (what a CSRF page would send). Like `Cookie`,
+  // `Origin` is a forbidden header stripped by the Request constructor but RETAINED via headers.set —
+  // so the handler can observe it, making "the route ignores Origin" a REAL gate (a route that added a
+  // same-site/Origin check would branch on this and turn the test RED). This is the coverage the
+  // earlier draft wrongly believed impossible.
+  function originBearingRequest(url: string, method: string, body?: unknown): Request {
+    const req = new Request(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    req.headers.set("origin", "https://evil.example");
+    return req;
+  }
+
+  it("POST sets no Set-Cookie (no ambient credential exists to mint/ride)", async () => {
+    createBoard.mockResolvedValue(sampleBoard());
+    const res = await POST(jsonRequest("http://test/api/boards", "POST", {}));
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("PATCH sets no Set-Cookie", async () => {
+    renameBoard.mockResolvedValue(sampleBoard({ name: "x" }));
+    const res = await PATCH(
+      jsonRequest(`http://test/api/boards/${VALID_ID}`, "PATCH", { name: "x" }),
+      patchContext(VALID_ID),
+    );
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("DELETE sets no Set-Cookie", async () => {
+    deleteBoard.mockResolvedValue(true);
+    const res = await DELETE(
+      jsonRequest(`http://test/api/boards/${VALID_ID}`, "DELETE"),
+      patchContext(VALID_ID),
+    );
+    expect(res.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("POST outcome is independent of a forged request Cookie (no ambient credential to ride)", async () => {
+    const board = sampleBoard({ name: "cookie test" });
+    createBoard.mockResolvedValue(board);
+
+    const request = cookieBearingRequest("http://test/api/boards", "POST", { name: "cookie test" });
+    // Precondition: the forged cookie is genuinely observable to the handler, so its indifference is a
+    // REAL gate (not a vacuous one a stripped header would create).
+    expect(request.headers.get("cookie")).toContain("session=");
+    const res = await POST(request);
+
+    // The route ignores the cookie entirely: it decides purely on the validated body, exactly as a
+    // no-cookie request would. There is no session for a forged cookie to authenticate AS (ADR-0020).
+    expect(res.status).toBe(201);
+    expect(createBoard).toHaveBeenCalledTimes(1);
+    expect(createBoard.mock.calls[0]?.[1]).toEqual({ name: "cookie test" });
+  });
+
+  it("PATCH outcome is independent of a forged request Cookie (validates body + id the same way)", async () => {
+    renameBoard.mockResolvedValue(sampleBoard({ name: "renamed" }));
+
+    const request = cookieBearingRequest(`http://test/api/boards/${VALID_ID}`, "PATCH", {
+      name: "renamed",
+    });
+    expect(request.headers.get("cookie")).toContain("session=");
+    const res = await PATCH(request, patchContext(VALID_ID));
+
+    expect(res.status).toBe(200);
+    expect(renameBoard).toHaveBeenCalledTimes(1);
+    expect(renameBoard.mock.calls[0]?.[2]).toBe("renamed");
+  });
+
+  it("DELETE outcome is independent of a forged request Cookie", async () => {
+    deleteBoard.mockResolvedValue(true);
+
+    const request = cookieBearingRequest(`http://test/api/boards/${VALID_ID}`, "DELETE");
+    expect(request.headers.get("cookie")).toContain("session=");
+    const res = await DELETE(request, patchContext(VALID_ID));
+
+    expect(res.status).toBe(204);
+    expect(deleteBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("POST outcome is independent of a forged cross-site Origin (no same-site gate, by design)", async () => {
+    const board = sampleBoard({ name: "origin test" });
+    createBoard.mockResolvedValue(board);
+
+    const request = originBearingRequest("http://test/api/boards", "POST", { name: "origin test" });
+    // Precondition: the forged Origin is genuinely observable to the handler (set via headers.set), so
+    // its indifference is a REAL gate — a route that rejected a cross-site Origin would 403 here.
+    expect(request.headers.get("origin")).toBe("https://evil.example");
+    const res = await POST(request);
+
+    // The route admits it on the validated body alone, exactly as a no-Origin request would: there is
+    // no ambient credential a cross-site page could ride, so an Origin check would buy nothing (ADR-0020).
+    expect(res.status).toBe(201);
+    expect(createBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("PATCH outcome is independent of a forged cross-site Origin", async () => {
+    renameBoard.mockResolvedValue(sampleBoard({ name: "renamed" }));
+
+    const request = originBearingRequest(`http://test/api/boards/${VALID_ID}`, "PATCH", {
+      name: "renamed",
+    });
+    expect(request.headers.get("origin")).toBe("https://evil.example");
+    const res = await PATCH(request, patchContext(VALID_ID));
+
+    expect(res.status).toBe(200);
+    expect(renameBoard).toHaveBeenCalledTimes(1);
+  });
+});
