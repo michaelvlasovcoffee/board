@@ -7,6 +7,12 @@ import { db } from "@/lib/db";
 // param (malformed -> 400) and the body, maps a missing row to 404, and returns the right status
 // for each verb (PATCH -> 200 updated board, DELETE -> 204). ARCHITECTURE §2 metadata path.
 // (No GET handler here, so no `dynamic`/caching directive is needed — PATCH/DELETE are never cached.)
+//
+// CSRF (NFR-4, resolved T6.2 / ADR-0020): these MUTATING routes are CSRF-safe BY CONSTRUCTION — the
+// app has no ambient credentials (no cookies/sessions, capability-URL model), so there is nothing for
+// a forged cross-site PATCH/DELETE to ride. No Origin gate is added (it would break same-origin
+// fetches for no gain). The posture is locked by tests/boards/api.route.test.ts; see ADR-0020 and the
+// collection route (app/api/boards/route.ts) for the full reasoning.
 
 // Next.js 16 App Router: dynamic route params are async.
 type RouteContext = { params: Promise<{ id: string }> };

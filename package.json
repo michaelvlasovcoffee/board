@@ -6,6 +6,7 @@
     "dev": "concurrently -n web,sync -c blue,magenta \"next dev\" \"npm run dev:sync\"",
     "dev:sync": "tsx watch server/sync-server.ts",
     "build": "next build",
+    "start": "next start",
     "start:sync": "tsx server/sync-server.ts",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
