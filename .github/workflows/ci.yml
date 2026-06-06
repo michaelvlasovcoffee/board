@@ -1,0 +1,60 @@
+name: CI
+
+# The commit gate, run in CI. Two lanes so the load-bearing DB behavior is actually verified, not
+# skipped (CLAUDE.md "if you can't verify it, don't ship it"; CONVENTIONS §1/§5):
+#   - verify       : the fast, connection-less lane (typecheck + lint + unit tests with a mocked db).
+#   - verify:db    : the SAME suite WITH DATABASE_URL set, so the DATABASE_URL-gated integration tests
+#                    run against a real Postgres — proving the jsonb round-trip (AC-5.3), the
+#                    debounced save-on-change into Postgres + final-persist on eviction (AC-5.1/5.2),
+#                    and the real-room cold-load. Without this lane those proofs would never execute.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: verify (connection-less)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      # No DATABASE_URL: the DB-gated tests skip, exactly as on a dev machine without a DB.
+      - run: npm run verify
+
+  verify-db:
+    name: verify:db (live Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: board
+          POSTGRES_PASSWORD: board
+          POSTGRES_DB: board
+        ports:
+          - 5432:5432
+        # Wait for Postgres to accept connections before the steps run.
+        options: >-
+          --health-cmd "pg_isready -U board -d board"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://board:board@localhost:5432/board
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      # `verify:db` is self-contained: it applies migrations (so board_snapshots / boards exist) and
+      # then runs the SAME suite as `verify` WITH DATABASE_URL set, so the DB-gated integration tests
+      # are ACTIVE, not skipped. DATABASE_URL is exported at the job level above; the script honours it.
+      - run: npm run verify:db
