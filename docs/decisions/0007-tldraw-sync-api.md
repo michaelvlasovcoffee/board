@@ -164,6 +164,35 @@ the sync server (CONVENTIONS §7).
   the sync server briefly), assert the "Reconnecting…" banner is visible, restore connectivity, assert
   it clears and a peer edit re-appears (resync without lost local changes).
 
+## Phase 4 — presence & live cursors (AC-4.1/4.2/4.3)
+
+Presence is **already broadcast** by `useSync`'s default user store (keyed on the `userPreferences`
+name + color we set in `<BoardCanvas>`), and `<Tldraw>` **renders peer cursors automatically** (name
+label + color). So:
+
+- **T4.1 live cursors (AC-4.1):** no new rendering code — it's built in. The gate is the **two-context
+  E2E**: move Alice's pointer over the canvas (`page.mouse.move` over `.tl-canvas`), then assert on
+  **Bob's** editor that a peer is present with Alice's name/color and a non-null cursor. Robust,
+  non-brittle read (mirrors the multiplayer specs): `editor.getCollaborators(): TLInstancePresence[]`
+  — each record has `{ userId, userName, color, cursor: {x,y} | null, selectedShapeIds, lastActivityTimestamp }`.
+  Prefer asserting `getCollaborators()` over scraping cursor DOM nodes (selector drifts between tldraw
+  versions); if a DOM assertion is wanted too, verify the live class against installed tldraw first.
+- **T4.2 presence list (AC-4.2):** the only real new app code. A small component rendered as a CHILD of
+  `<Tldraw>` (so it gets the editor via `useEditor()` from `tldraw`) listing active collaborators by
+  name + color. Read reactively — either `useValue('peers', () => editor.getCollaborators(), [editor])`
+  (`useValue` is in **`@tldraw/state-react`**; add it as an explicit dep, or import via the portable
+  path below) OR plain React: `useEditor()` + `useState` seeded from `getCollaborators()` + a
+  `editor.store.listen(update, { scope: 'presence' })` subscription that re-reads on presence change
+  (cleanest — no extra dep). Join/leave (AC-4.2 within 1s) falls out of the presence records appearing/
+  disappearing. E2E: with two contexts, Bob's list shows Alice; close Alice's context → Bob's list drops
+  her.
+- **T4.3 peer selection bounds (AC-4.3, nice-to-have):** tldraw already renders remote selection bounds
+  from `selectedShapeIds` in presence — likely zero code. Treat as non-blocking (PRD AC-4.3 "MAY").
+
+Identity note: cursors/presence carry this browser's `LocalIdentity` because `<BoardCanvas>` pushes it
+via `setUserPreferences` (and `useSync`'s default user store reads those same prefs). The editable-name
+half of AC-6.1 is already covered by `lib/identity.ts`; Phase 4 proves it reaches peers.
+
 ## Source of truth
 
 Verified against the installed type definitions on 2026-06-06:
