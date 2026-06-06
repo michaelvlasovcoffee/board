@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { newBoardId } from "@/lib/boards/schema";
-import { connectionPath, type RoomHandle, RoomRegistry, sessionIdFromUrl } from "@/server/rooms";
+import type { Logger } from "@/server/logger";
+import {
+  boardExists,
+  connectionPath,
+  logSocketSession,
+  type RoomHandle,
+  RoomRegistry,
+  type SessionSocket,
+  sessionIdFromUrl,
+} from "@/server/rooms";
 
 // A document record from a tldraw RoomSnapshot — we only read `state.typeName` to assert that a
 // fresh room has loaded NO user shapes (i.e. no Postgres snapshot, deferred to T2.3).
@@ -94,6 +103,95 @@ describe("sessionIdFromUrl()", () => {
   });
 });
 
+describe("logSocketSession() — connect/disconnect wiring (T5.3, NFR-6)", () => {
+  // NFR-6 names connect/disconnect FIRST. The logger LOGIC (record formatting) is proven in
+  // logger.test.ts, but that doesn't prove the sync server actually CALLS it on a socket open/close
+  // with the right fields. logSocketSession is the extracted call-site wiring the entrypoint uses, so
+  // these unit tests close that integration-boundary gap (a regression that drops the close listener,
+  // mis-nests it, or logs the wrong fields fails HERE — not only in the live e2e socket round-trip).
+
+  // A fake `ws`-shaped socket: records the registered 'close' listener so the test can fire it. Only
+  // the `on('close', …)` surface logSocketSession depends on is modelled (SessionSocket).
+  function makeFakeSocket() {
+    let closeListener: (() => void) | undefined;
+    const socket: SessionSocket = {
+      on: (event, listener) => {
+        if (event === "close") closeListener = listener;
+      },
+    };
+    return {
+      socket,
+      fireClose: () => {
+        if (!closeListener) throw new Error("no 'close' listener was registered");
+        closeListener();
+      },
+    };
+  }
+
+  // A logger that captures the (event, fields) of each info() call so we assert on structure not text.
+  function makeCapturingLogger() {
+    const info: Array<{ event: string; fields: Record<string, unknown> | undefined }> = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: (event, fields) => info.push({ event, fields }),
+      warn: () => {},
+      error: () => {},
+    };
+    return { logger, info };
+  }
+
+  it("emits a `connect` log immediately with { boardId, sessionId }", () => {
+    const { socket } = makeFakeSocket();
+    const { logger, info } = makeCapturingLogger();
+
+    logSocketSession(socket, { boardId: "board-1", sessionId: "sess-1", logger });
+
+    // The connect event fires the instant the session is admitted — before any close.
+    expect(info).toHaveLength(1);
+    expect(info[0]?.event).toBe("connect");
+    expect(info[0]?.fields).toMatchObject({ boardId: "board-1", sessionId: "sess-1" });
+  });
+
+  it("emits a `disconnect` log with { boardId, sessionId } ONLY when the socket closes", () => {
+    const { socket, fireClose } = makeFakeSocket();
+    const { logger, info } = makeCapturingLogger();
+
+    logSocketSession(socket, { boardId: "board-2", sessionId: "sess-2", logger });
+
+    // Before the socket closes there is exactly one record (connect) — no premature disconnect.
+    expect(info.map((r) => r.event)).toEqual(["connect"]);
+
+    // The socket closes -> the registered close listener fires the disconnect log with the same fields.
+    fireClose();
+    expect(info.map((r) => r.event)).toEqual(["connect", "disconnect"]);
+    expect(info[1]?.fields).toMatchObject({ boardId: "board-2", sessionId: "sess-2" });
+  });
+});
+
+describe("boardExists() — upgrade-admission predicate (T5.1, board existence)", () => {
+  // T5.1 closes the gap that connectionPath only validates id FORMAT: a well-formed but
+  // nonexistent/deleted board id must NOT warm a room. The predicate calls getBoard(db, id) and
+  // admits only when a row comes back. Asserted against a mocked db (no live Postgres), mirroring
+  // the persistence.test.ts mock pattern.
+  function mockDb(rows: unknown[]) {
+    const where = vi.fn().mockResolvedValue(rows);
+    const from = vi.fn().mockReturnValue({ where });
+    const select = vi.fn().mockReturnValue({ from });
+    return { select } as unknown as Parameters<typeof boardExists>[0];
+  }
+
+  it("admits (true) when the board exists in Postgres", async () => {
+    const id = newBoardId();
+    const db = mockDb([{ id, name: "Existing board" }]);
+    await expect(boardExists(db, id)).resolves.toBe(true);
+  });
+
+  it("refuses (false) when no board has that id (never created or deleted)", async () => {
+    const db = mockDb([]);
+    await expect(boardExists(db, newBoardId())).resolves.toBe(false);
+  });
+});
+
 describe("RoomRegistry", () => {
   // The async factory now returns a Promise<RoomHandle> (the default factory cold-loads a snapshot
   // from Postgres, T2.3). The fakes resolve immediately so the lifecycle assertions still hold.
@@ -148,7 +246,22 @@ describe("RoomRegistry", () => {
 
     await registry.getOrCreateRoom(id);
 
-    expect(createRoom).toHaveBeenCalledWith(id, expect.any(Function));
+    expect(createRoom).toHaveBeenCalledWith(id, expect.any(Function), expect.anything());
+  });
+
+  it("forwards the injected logger to the createRoom factory (T5.3 observability threading, NFR-6)", async () => {
+    // T5.3 (NFR-6): the persister's success/failure logs must carry the boardId, so the logger is
+    // threaded from the process entrypoint through the registry into the room factory (where the
+    // persister is wired). Here we only assert the registry HANDS the factory the logger it was given;
+    // the persister→logger routing on a real save failure is the DB-gated rooms.int.test.ts gate.
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const createRoom = fakeFactory();
+    const registry = new RoomRegistry({ createRoom, logger });
+    const id = newBoardId();
+
+    await registry.getOrCreateRoom(id);
+
+    expect(createRoom).toHaveBeenCalledWith(id, expect.any(Function), logger);
   });
 
   it("evicts a room so a later getOrCreateRoom re-creates it", async () => {
@@ -254,6 +367,28 @@ describe("RoomRegistry onSessionRemoved wiring", () => {
     getCallback()({ numSessionsRemaining: 1, sessionId: "s1" });
 
     expect(registry.size()).toBe(1);
+  });
+
+  it("last-vs-only: one of two sessions leaving keeps the room warm; only the LAST leaving evicts it (AC-5.2)", async () => {
+    // The core last-user-leave invariant: with two collaborators, the FIRST to leave reports a
+    // remaining session (room stays warm so the peer keeps editing live state); only when the LAST
+    // leaves (numSessionsRemaining === 0) is the room released. Models the e2e last-vs-only gate at
+    // the unit level, against the same onSessionRemoved → evict wiring.
+    const { registry, getCallback } = buildRegistryCapturingCallback();
+    const id = newBoardId();
+
+    await registry.getOrCreateRoom(id);
+    expect(registry.isWarm(id)).toBe(true);
+
+    // Two sessions joined (s1, s2); s1 leaves first → one remains. The room must NOT be evicted.
+    getCallback()({ numSessionsRemaining: 1, sessionId: "s1" });
+    expect(registry.isWarm(id)).toBe(true);
+    expect(registry.size()).toBe(1);
+
+    // The LAST session (s2) leaves → zero remaining → the room is evicted (final persist + close).
+    getCallback()({ numSessionsRemaining: 0, sessionId: "s2" });
+    expect(registry.isWarm(id)).toBe(false);
+    expect(registry.size()).toBe(0);
   });
 });
 

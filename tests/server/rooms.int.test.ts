@@ -5,8 +5,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import { newBoardId } from "@/lib/boards/schema";
 import { db } from "@/lib/db";
 import { boards } from "@/lib/db/schema";
+import type { LogFields, Logger } from "@/server/logger";
 import { loadSnapshot, SNAPSHOT_DEBOUNCE_MS, saveSnapshot } from "@/server/persistence";
-import { createPersistentRoom, type RoomHandle } from "@/server/rooms";
+import { createPersistentRoom, type RoomHandle, RoomRegistry } from "@/server/rooms";
 
 // T2.3 — the ROOM-LEVEL persistence wiring against LIVE Postgres on :5432. The pieces in isolation
 // (loadSnapshot/saveSnapshot jsonb round-trip, the debounce scheduler) are proven elsewhere; THIS
@@ -103,6 +104,21 @@ async function waitForSnapshot(boardId: string, timeoutMs: number): Promise<Room
   }
 }
 
+// Poll an in-process predicate (e.g. "did the failure log record arrive yet?") until it returns a
+// value or we give up — a bounded poll, not a fixed sleep, so the debounce-timer save (real timers)
+// has time to fire+reject without asserting on a wall-clock sleep (CONVENTIONS §5).
+async function waitForRecord<T>(
+  find: () => T | undefined,
+  timeoutMs: number,
+): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const hit = find();
+    if (hit !== undefined || Date.now() >= deadline) return hit;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 // Build a non-empty RoomSnapshot the way the room would: put a shape into a real room and read it
 // back. This is what a prior session would have persisted, so AC-5.3 restore is realistic.
 async function snapshotWithOneShape(): Promise<RoomSnapshot> {
@@ -189,6 +205,168 @@ describe.skipIf(!hasDb)(
 
       if (!room.getCurrentSnapshot) throw new Error("expected a real room with getCurrentSnapshot");
       expect(shapeCount(room.getCurrentSnapshot())).toBe(1);
+    });
+
+    it("AC-5.2: the LAST session leaving drives onSessionRemoved → evict → flush, persisting a within-debounce edit (full registry path)", async () => {
+      // The end-to-end durability path the live sync server runs on last-user-leave, exercised through
+      // the REAL RoomRegistry (not a direct dispose() call): the registry hands createPersistentRoom an
+      // onSessionRemoved callback that evicts iff numSessionsRemaining === 0; eviction awaits dispose()
+      // = flush() (commit the pending save) then close(). We capture that callback, make a within-window
+      // edit (the debounce has NOT fired), fire the LAST-leave (0 remaining), await the eviction, and
+      // assert the final edit is durably in board_snapshots — proving persist-before-release end to end.
+      const boardId = await makeBoard();
+
+      // Capture the registry-provided onSessionRemoved so we can simulate the last socket leaving
+      // without a real WebSocket; the room itself is a real persistent room over live Postgres.
+      let onSessionRemoved!: (args: { numSessionsRemaining: number; sessionId: string }) => void;
+      let createdRoom!: RoomHandle;
+      const registry = new RoomRegistry({
+        createRoom: async (id, cb) => {
+          onSessionRemoved = cb;
+          createdRoom = await createPersistentRoom(db, id, cb);
+          return createdRoom;
+        },
+      });
+
+      await registry.getOrCreateRoom(boardId);
+      expect(registry.isWarm(boardId)).toBe(true);
+
+      // A within-window edit: the debounced save has NOT yet fired, so only the eviction flush can save it.
+      await edit(createdRoom, (store) => {
+        store.put(geoShape("lastleave", 222));
+      });
+      // tldraw delivers the storage onChange (-> persister.scheduleSave) via a MicrotaskNotifier, i.e.
+      // on a LATER microtask, not synchronously with updateStore (@tldraw/sync-core). Drain the
+      // microtask queue here so the test deterministically models the production path (where the edit's
+      // macrotask ends and the onChange microtask runs before the later disconnect macrotask). The
+      // flush() durability barrier persists the final state REGARDLESS of whether scheduleSave ran, so
+      // this drain is for fidelity/determinism, not correctness — the gate holds either way.
+      await new Promise((r) => setTimeout(r, 0));
+
+      // First of two leaving keeps the room warm (one remaining) — release must NOT happen yet.
+      onSessionRemoved({ numSessionsRemaining: 1, sessionId: "s1" });
+      expect(registry.isWarm(boardId)).toBe(true);
+
+      // The LAST session leaves → numSessionsRemaining === 0 → evict (flush + close). Await it for
+      // determinism (the registry tracks the in-flight eviction so the final write is awaited).
+      onSessionRemoved({ numSessionsRemaining: 0, sessionId: "s2" });
+      await registry.evict(boardId); // idempotent: returns the in-flight eviction's promise.
+      expect(registry.isWarm(boardId)).toBe(false);
+
+      const persisted = await loadSnapshot(db, boardId);
+      expect(persisted).not.toBeNull();
+      expect(shapeCount(persisted as RoomSnapshot)).toBe(1);
+      expect(
+        (persisted as RoomSnapshot).documents.some((d) => d.state.id === "shape:lastleave"),
+      ).toBe(true);
+    });
+
+    it("T5.3/NFR-6: createPersistentRoom routes the persister's SUCCESS log through the injected logger (event:'snapshot_saved' + boardId)", async () => {
+      // The persist-SUCCESS half of NFR-6 wired end to end through a REAL room: an edit, then dispose()
+      // flushes the save to completion; the injected logger must receive a structured snapshot_saved
+      // record carrying the boardId. (The failure half is below; the pure routing is in persistence.test.)
+      const boardId = await makeBoard();
+      const records: Array<{ event: string; fields: LogFields | undefined }> = [];
+      const logger: Logger = {
+        debug: () => {},
+        info: (event, fields) => {
+          records.push({ event, fields });
+        },
+        warn: () => {},
+        error: () => {},
+      };
+      const room = await createPersistentRoom(db, boardId, noop, logger);
+
+      await edit(room, (store) => {
+        store.put(geoShape("logged", 100));
+      });
+      if (!room.dispose) throw new Error("expected a real room with dispose()");
+      await room.dispose();
+      openRooms.delete(room);
+
+      const saved = records.find((r) => r.event === "snapshot_saved");
+      expect(saved).toBeDefined();
+      expect(saved?.fields?.boardId).toBe(boardId);
+    });
+
+    it("T5.3/NFR-6: createPersistentRoom routes the persister's FAILURE log through the injected logger (event:'snapshot_save_failed' + boardId + error)", async () => {
+      // The persist-FAILURE half of NFR-6: a save that REJECTS (here, the board row is deleted mid-
+      // session so the snapshot FK violates) must surface a structured snapshot_save_failed record with
+      // the boardId + an error string — NOT crash the long-lived process. Drives the real onError seam.
+      const boardId = await makeBoard();
+      const errors: Array<{ event: string; fields: LogFields | undefined }> = [];
+      const logger: Logger = {
+        debug: () => {},
+        info: () => {},
+        warn: () => {},
+        error: (event, fields) => {
+          errors.push({ event, fields });
+        },
+      };
+      const room = await createPersistentRoom(db, boardId, noop, logger);
+      openRooms.add(room);
+
+      // Delete the parent board row FIRST, then edit: the debounced save's UPSERT into board_snapshots
+      // (FK board_snapshots.board_id -> boards.id) now has no parent row and rejects. The DEBOUNCE-TIMER
+      // path routes that rejection to onError -> the structured snapshot_save_failed log. (The eviction
+      // FLUSH path now ALSO routes its final-save failure through onError — proven by the eviction-flush
+      // failure test below; this test pins the timer path.)
+      await db.delete(boards).where(eq(boards.id, boardId));
+      createdBoardIds.delete(boardId); // already gone
+
+      await edit(room, (store) => {
+        store.put(geoShape("willfail", 100));
+      });
+
+      // Wait out the real debounce window plus headroom so the timer fires the save, it rejects, the
+      // persister swallows it and reports via onError -> logger.error. Real timers (a real DB write).
+      const failed = await waitForRecord(
+        () => errors.find((r) => r.event === "snapshot_save_failed"),
+        SNAPSHOT_DEBOUNCE_MS + 2000,
+      );
+      expect(failed).toBeDefined();
+      expect(failed?.fields?.boardId).toBe(boardId);
+      expect(failed?.fields?.error).toBeDefined();
+    });
+
+    it("T5.3/NFR-6: the EVICTION-FLUSH final save failure is observable — dispose() routes it through onError (the most critical persist's failure is logged)", async () => {
+      // The single most consequential persist is the eviction / last-user-leave flush (dispose() ->
+      // persister.flush() -> the final commit before the room is released). NFR-6 requires THAT failure
+      // to be observable. Drives the real room's dispose() with a save that REJECTS (board deleted mid-
+      // session → FK violation on the snapshot UPSERT) and asserts the injected logger receives a
+      // structured snapshot_save_failed record — AND that dispose() still resolves (the eviction path
+      // must never reject / crash the long-lived process). This is the gap the prior FAILURE test could
+      // not cover: it drove the debounce-timer path because flush() used to swallow failures silently.
+      const boardId = await makeBoard();
+      const errors: Array<{ event: string; fields: LogFields | undefined }> = [];
+      const logger: Logger = {
+        debug: () => {},
+        info: () => {},
+        warn: () => {},
+        error: (event, fields) => {
+          errors.push({ event, fields });
+        },
+      };
+      const room = await createPersistentRoom(db, boardId, noop, logger);
+
+      // Make a within-window edit, then delete the parent board row so the FINAL flush save's UPSERT
+      // (FK board_snapshots.board_id -> boards.id) has no parent row and rejects. The edit alone does
+      // NOT need to cross the debounce window — flush()'s unconditional final save is what fails here.
+      await edit(room, (store) => {
+        store.put(geoShape("evictfail", 100));
+      });
+      await db.delete(boards).where(eq(boards.id, boardId));
+      createdBoardIds.delete(boardId); // already gone
+
+      // dispose() = flush() (the eviction barrier) then close(). The flush's final save rejects; the
+      // persister routes it to onError -> logger.error, and dispose() must STILL resolve (never reject).
+      if (!room.dispose) throw new Error("expected a real room with dispose()");
+      await expect(room.dispose()).resolves.toBeUndefined();
+
+      const failed = errors.find((r) => r.event === "snapshot_save_failed");
+      expect(failed).toBeDefined();
+      expect(failed?.fields?.boardId).toBe(boardId);
+      expect(failed?.fields?.error).toBeDefined();
     });
 
     it("AC-5.4: state survives a process restart — a brand-new room (restarted process) cold-loads the edit a now-gone room (crashed process) persisted", async () => {

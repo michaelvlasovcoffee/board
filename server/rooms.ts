@@ -20,8 +20,10 @@ import {
 } from "@tldraw/sync-core";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { boardIdSchema } from "@/lib/boards/schema";
+import { getBoard } from "@/lib/boards/service";
 import { db } from "@/lib/db";
 import type * as schema from "@/lib/db/schema";
+import { createLogger, type Logger } from "@/server/logger";
 import { createSnapshotPersister, loadSnapshot, saveSnapshot } from "@/server/persistence";
 
 // The injectable db handle: the shared Drizzle client (or a compatible mock in tests). Mirrors the
@@ -61,12 +63,54 @@ export interface SessionRemovedArgs {
 // A factory that builds a room for `boardId`, wiring the registry-provided `onSessionRemoved` so
 // the registry can evict the room when its last session leaves. ASYNC because the default factory
 // must cold-load the persisted snapshot from Postgres before seeding the room (T2.3, AC-5.3).
+// `logger` (T5.3, NFR-6) is threaded so the persister's success/failure logs carry the boardId.
 export type CreateRoom = (
   boardId: string,
   onSessionRemoved: (args: SessionRemovedArgs) => void,
+  logger: Logger,
 ) => Promise<RoomHandle>;
 
 const CONNECT_PREFIX = "/connect/";
+
+/**
+ * Coerce an unknown thrown value to a string suitable for a structured `error` log field. An `Error`
+ * is reduced to its `message` (the logger never emits a stack — it can embed secrets); anything else
+ * is stringified. Keeps the logger's field bag a safe primitive without leaking objects/`[object …]`.
+ */
+function toError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * The minimal event-emitter surface a connected socket exposes for lifecycle logging — exactly the
+ * Node `ws` `WebSocket.on('close', …)` shape. Kept narrow (and INJECTABLE) so the connect/disconnect
+ * wiring is unit-testable with a fake emitter, without standing up a real ws server (happy-dom can't).
+ */
+export interface SessionSocket {
+  on(event: "close", listener: () => void): void;
+}
+
+/**
+ * Wire the NFR-6 connect/disconnect structured logs for one admitted session (T5.3). Called by the
+ * entrypoint the instant a socket is upgraded into a room:
+ *   - emits `connect { boardId, sessionId }` immediately (the session is now live), and
+ *   - registers a `close` listener that emits `disconnect { boardId, sessionId }` when the socket ends.
+ *
+ * Extracted from `sync-server.ts`'s `admit()` so the WIRING itself — that these two flagship NFR-6
+ * events fire, on the right edge, with the right fields — is covered by the `npm run verify` lane
+ * (tests/server/rooms.test.ts), not only the logger's record-formatting logic. The live ws round-trip
+ * stays e2e (`e2e/sync-server.spec.ts`); this closes the integration-boundary gap between them.
+ */
+export function logSocketSession(
+  socket: SessionSocket,
+  opts: { boardId: string; sessionId: string; logger: Logger },
+): void {
+  const { boardId, sessionId, logger } = opts;
+  logger.info("connect", { boardId, sessionId });
+  socket.on("close", () => {
+    logger.info("disconnect", { boardId, sessionId });
+  });
+}
 
 /**
  * Parse and validate a `/connect/:id` request path. Returns the board id when the path is exactly
@@ -88,6 +132,26 @@ export function connectionPath(url: string | undefined): string | null {
 
   const parsed = boardIdSchema.safeParse(rest);
   return parsed.success ? parsed.data : null;
+}
+
+/**
+ * The upgrade-admission existence check (T5.1, NFR-4). `connectionPath` only validates the id
+ * FORMAT, so a well-formed but nonexistent/deleted board id would otherwise still warm a room. This
+ * closes that gap: it looks the board up via `getBoard` and returns whether a row exists. The sync
+ * server runs this AFTER the cheap rate-limit + Origin checks (so abusive/cross-site traffic never
+ * reaches the DB) and refuses the upgrade (404) — WITHOUT creating a room — when it returns false.
+ */
+export async function boardExists(database: RoomsDb, boardId: string): Promise<boolean> {
+  return (await getBoard(database, boardId)) !== undefined;
+}
+
+/**
+ * `boardExists` bound to the shared Drizzle client — the production existence check the entrypoint
+ * calls. Mirrors `defaultCreateRoom`: keeps the `db` wiring inside this module so `sync-server.ts`
+ * stays a thin entrypoint that never imports the raw client (CONVENTIONS §4).
+ */
+export function boardExistsDefault(boardId: string): Promise<boolean> {
+  return boardExists(db, boardId);
 }
 
 /**
@@ -122,6 +186,7 @@ export async function createPersistentRoom(
   database: RoomsDb,
   boardId: string,
   onSessionRemoved: (args: SessionRemovedArgs) => void,
+  logger: Logger = createLogger(),
 ): Promise<RoomHandle> {
   // Cold-load the persisted snapshot (null -> a fresh empty room). This is "load on room init".
   const loaded = await loadSnapshot(database, boardId);
@@ -130,9 +195,14 @@ export async function createPersistentRoom(
   // A failed debounced save (e.g. the board was deleted mid-session → FK violation) is logged, NEVER
   // thrown — the sync server is long-lived and shared by every board's room, so an unhandled rejection
   // here would take the whole process (and all other boards) down.
+  // T5.3 (NFR-6): a completed save emits a structured `snapshot_saved` record and a failed one a
+  // `snapshot_save_failed` record (with the error message, never the stack/secrets) — the persist
+  // success+failure half of observability. Neither hook is awaited inside the save, so logging never
+  // delays the write or escapes into the fire-and-forget timer/eviction flush.
   const persister = createSnapshotPersister({
     save: () => saveSnapshot(database, boardId, room.getCurrentSnapshot()),
-    onError: (err) => console.error(`[sync] snapshot save failed board=${boardId}`, err),
+    onSuccess: () => logger.info("snapshot_saved", { boardId }),
+    onError: (err) => logger.error("snapshot_save_failed", { boardId, error: toError(err) }),
   });
 
   const storage = new InMemorySyncStorage({
@@ -170,8 +240,9 @@ export async function createPersistentRoom(
 function defaultCreateRoom(
   boardId: string,
   onSessionRemoved: (args: SessionRemovedArgs) => void,
+  logger: Logger,
 ): Promise<RoomHandle> {
-  return createPersistentRoom(db, boardId, onSessionRemoved);
+  return createPersistentRoom(db, boardId, onSessionRemoved, logger);
 }
 
 /**
@@ -189,9 +260,13 @@ export class RoomRegistry {
   // not a stale one (closes the read-after-write race; AC-5.2/AC-5.4 durability).
   private readonly evicting = new Map<string, Promise<void>>();
   private readonly createRoom: CreateRoom;
+  // The structured logger (T5.3, NFR-6) handed to each room factory so the persister's success/failure
+  // logs carry the boardId. The entrypoint injects the process-wide logger; defaults to a fresh one.
+  private readonly logger: Logger;
 
-  constructor(opts: { createRoom?: CreateRoom } = {}) {
+  constructor(opts: { createRoom?: CreateRoom; logger?: Logger } = {}) {
     this.createRoom = opts.createRoom ?? defaultCreateRoom;
+    this.logger = opts.logger ?? createLogger();
   }
 
   /**
@@ -209,12 +284,16 @@ export class RoomRegistry {
     // AFTER it commits so the cold-load below reads the freshest snapshot (read-after-write safety).
     const pendingEviction = this.evicting.get(boardId);
     const create = () =>
-      this.createRoom(boardId, ({ numSessionsRemaining }) => {
-        if (numSessionsRemaining === 0) {
-          // Last session left: evict (final persist + close), awaited internally for durability.
-          void this.evict(boardId);
-        }
-      });
+      this.createRoom(
+        boardId,
+        ({ numSessionsRemaining }) => {
+          if (numSessionsRemaining === 0) {
+            // Last session left: evict (final persist + close), awaited internally for durability.
+            void this.evict(boardId);
+          }
+        },
+        this.logger,
+      );
 
     const creating = pendingEviction
       ? pendingEviction.then(create, create) // proceed whether the prior eviction resolved or rejected

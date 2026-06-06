@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { BoardCanvas } from "@/components/BoardCanvas";
+import { BoardHeader } from "@/components/BoardHeader";
 import { RegisterKnownBoard } from "@/components/RegisterKnownBoard";
 import { boardIdSchema } from "@/lib/boards/schema";
 import { getBoard, touchBoardOpened } from "@/lib/boards/service";
@@ -49,9 +50,10 @@ export default async function BoardPage({ params }: BoardPageProps): Promise<Rea
   return (
     <main className="flex w-full flex-1 flex-col">
       <RegisterKnownBoard id={board.id} />
-      <header className="flex shrink-0 items-center gap-4 border-foreground/10 border-b px-4 py-3">
-        <h1 className="truncate font-semibold text-xl tracking-tight">{board.name}</h1>
-      </header>
+      {/* T5.4 — the board chrome header: name + keyboard-accessible rename dialog (AC-1.3, NFR-7) +
+          copy-share-link (AC-6.2). A 'use client' component so it owns the rename/copy interactions;
+          seeded with the server-rendered name. */}
+      <BoardHeader boardId={board.id} name={board.name} />
       <div className="relative min-h-0 flex-1">
         <BoardCanvas boardId={board.id} />
       </div>
