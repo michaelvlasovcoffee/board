@@ -43,23 +43,38 @@ let mockStore: MockStore = {
 
 vi.mock("tldraw/tldraw.css", () => ({}));
 
+// A minimal fake editor for the in-canvas <PresenceList> child (T4.2): it reads self identity off
+// editor.user and peers off getCollaborators(). No peers here — this test only asserts the roster is
+// MOUNTED inside the canvas; the roster's own derivation is covered by tests/board/presence-list.test.tsx.
+const FAKE_PRESENCE_EDITOR = {
+  user: { getId: () => "user:self", getName: () => "Self", getColor: () => "#02B1CC" },
+  getCollaborators: () => [] as Array<{ userId: string; userName: string; color: string }>,
+};
+
 vi.mock("tldraw", () => ({
   // A lightweight stand-in: records props and renders a marker so the test can assert mount count.
   // It mirrors the real <TldrawEditor> store-status handling that matters here: when handed an
   // `{ status: 'error' }` store it THROWS store.error during render (tldraw's TldrawEditor does
   // `case 'error': throw store.error`). This lets the tests prove BoardCanvas never hands an error
-  // store to <Tldraw> (which, with no error boundary, would crash the whole board route).
+  // store to <Tldraw> (which, with no error boundary, would crash the whole board route). It also
+  // RENDERS its children, since <PresenceList> (T4.2) is mounted as a child of <Tldraw> so it can read
+  // the live editor — the test asserts that mount.
   Tldraw: (props: Record<string, unknown>) => {
     tldrawCalls.push(props);
     const store = props.store as { status?: string; error?: unknown } | undefined;
     if (store?.status === "error") throw store.error;
-    return <div data-testid="tldraw-mock" />;
+    return <div data-testid="tldraw-mock">{props.children as React.ReactNode}</div>;
   },
   setUserPreferences: (user: { id: string; name?: string | null; color?: string | null }) => {
     setUserPreferencesCalls.push(user);
   },
   // The component passes `assets` straight through to useSync; a harmless stand-in here.
   inlineBase64AssetStore: { upload: vi.fn(), resolve: vi.fn() },
+  // <PresenceList> (rendered inside <Tldraw>) reads these: useEditor for the live editor, useValue to
+  // derive the roster reactively. Reduced to their faithful minimum (return the fake editor; run the
+  // compute fn now) so the roster mounts in this happy-dom test without a real tldraw editor.
+  useEditor: () => FAKE_PRESENCE_EDITOR,
+  useValue: (_name: string, fn: () => unknown, _deps: unknown[]) => fn(),
 }));
 
 vi.mock("@tldraw/sync", () => ({
@@ -125,6 +140,16 @@ describe("BoardCanvas", () => {
   it("publishes the editor on window.__boardEditor via onMount (e2e driver seam)", () => {
     render(<BoardCanvas boardId={BOARD_ID} />);
     expect(typeof tldrawCalls[0]?.onMount).toBe("function");
+  });
+
+  // T4.2 — the presence roster (AC-4.2) is mounted INSIDE <Tldraw> so it can read the live editor
+  // (useEditor only resolves under <Tldraw>). It must render with the canvas in the normal synced state.
+  it("mounts the presence list inside the canvas (AC-4.2 roster)", () => {
+    render(<BoardCanvas boardId={BOARD_ID} />);
+    const presence = screen.getByTestId("presence-list");
+    expect(presence).toBeInTheDocument();
+    // Rendered as a CHILD of <Tldraw> (so useEditor resolves), not a detached sibling.
+    expect(screen.getByTestId("tldraw-mock")).toContainElement(presence);
   });
 
   it("pushes this browser's local identity (id/name/color) into tldraw user preferences", () => {
