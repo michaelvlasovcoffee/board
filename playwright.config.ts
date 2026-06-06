@@ -41,7 +41,19 @@ export default defineConfig({
       url: `http://localhost:${SYNC_PORT}/healthz`,
       // SYNC_DEBUG exposes GET /debug/rooms so e2e can assert the live onSessionRemoved -> evict
       // seam (AC-5.2) after the last socket closes. Test-only; off in dev/prod.
-      env: { SYNC_DEBUG: "1" },
+      env: {
+        SYNC_DEBUG: "1",
+        // T5.1 (NFR-4) handshake security for the live suite:
+        // - ALLOWED_ORIGINS must include the web-app origin so the real `useSync` connections from
+        //   :3000 (multiplayer/presence/persistence/reconnect) keep reaching OPEN.
+        ALLOWED_ORIGINS: BASE_URL,
+        // - A SHORT-window per-IP limit: all e2e traffic shares 127.0.0.1, so a long window would let
+        //   the busy suites accumulate and false-trip the limiter. A 1s window refills between tests;
+        //   30/s is far above any single spec's socket burst, yet low enough that sync-security.spec
+        //   can deterministically drive PAST it in one back-to-back burst.
+        SYNC_RATE_LIMIT: "30",
+        SYNC_RATE_LIMIT_WINDOW_MS: "1000",
+      },
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
       stdout: "pipe",

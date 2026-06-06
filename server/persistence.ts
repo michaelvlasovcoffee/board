@@ -16,6 +16,7 @@ import { eq, sql } from "drizzle-orm";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type * as schema from "@/lib/db/schema";
 import { boardSnapshots } from "@/lib/db/schema";
+import { snapshotByteLength, snapshotWithinBounds } from "@/server/security";
 
 // The injectable handle: the shared Drizzle client, or any compatible (mock) implementing the
 // query surface these functions use — so the wiring is unit-testable without a live database.
@@ -45,6 +46,18 @@ export async function saveSnapshot(
   boardId: string,
   snapshot: RoomSnapshot,
 ): Promise<void> {
+  // T5.1 (NFR-4): refuse to persist an over-bound snapshot rather than landing a pathological/oversized
+  // payload in Postgres. The bound here is the FULL-DOCUMENT cap (MAX_SNAPSHOT_BYTES, server/security.ts)
+  // — DISTINCT from and far above the per-frame MAX_WS_MESSAGE_BYTES — because BoardCanvas embeds images
+  // inline (base64) in the document, so a legitimate board with several pasted images can total many MiB
+  // and must still persist (else the save throws, the persister swallows it, and every later edit is lost
+  // on eviction). An oversized save throws (caught by the persister's onError, which logs and never
+  // crashes the long-lived process); the bound is a backstop against a pathological snapshot only.
+  if (!snapshotWithinBounds(snapshot)) {
+    throw new Error(
+      `saveSnapshot: snapshot for board=${boardId} exceeds the max size (${snapshotByteLength(snapshot)} bytes)`,
+    );
+  }
   await db
     .insert(boardSnapshots)
     .values({ boardId, snapshot })
@@ -63,11 +76,19 @@ export interface SnapshotPersister {
   /** Note that the canvas changed; schedules (or re-arms) a debounced save. */
   scheduleSave(): void;
   /**
-   * Settle the persister: run any pending save now, cancel the debounce, AND await any save that is
-   * already in flight (a debounced timer that has fired but whose write has not yet committed). When
-   * the returned promise resolves, the latest scheduled state is durably persisted. Used on room
-   * eviction so the final state is always written before the room is released (AC-5.2). Safe to call
-   * any time; a no-op (resolves immediately) when nothing is pending and nothing is in flight.
+   * Settle the persister: cancel the debounce, await any save already in flight, then perform ONE
+   * final save of the current state. When the returned promise resolves, the latest committed state
+   * is durably persisted. Used on room eviction so the final state is always written before the room
+   * is released (AC-5.2).
+   *
+   * The final save is UNCONDITIONAL — it does NOT depend on a prior `scheduleSave()` having run.
+   * This is the durability barrier: tldraw delivers the storage `onChange` (which calls
+   * `scheduleSave()`) via a MicrotaskNotifier — i.e. on a LATER microtask, not synchronously with the
+   * edit (@tldraw/sync-core MicrotaskNotifier). If eviction's `flush()` runs in the same macrotask as
+   * the edit, before that microtask drains, a flush that only saved "if something was scheduled"
+   * would see nothing scheduled and silently drop the final edit. By always reading the live snapshot
+   * via the injected `save` here, durability is enforced by the code, not by incidental event-loop
+   * ordering.
    */
   flush(): Promise<void>;
 }
@@ -78,13 +99,22 @@ export interface SnapshotPersister {
  *
  * - `scheduleSave()` (wire to the storage `onChange`) (re-)arms a timer; only the last change in a
  *   burst results in a write, ~`SNAPSHOT_DEBOUNCE_MS` after it (AC-5.1).
- * - `flush()` runs any pending save now, clears the timer, and AWAITS any in-flight save — so a
- *   caller awaiting `flush()` knows the final persist completed (AC-5.2). It also re-checks after the
- *   in-flight write settles: if a fresh change was scheduled while that write was running, it drains
- *   that too, so the durable state never lags the last scheduled change.
+ * - `flush()` clears the timer, awaits any in-flight save, then performs ONE final save of the
+ *   current state — UNCONDITIONALLY, so it never depends on the microtask-deferred `onChange` having
+ *   already armed `scheduleSave()` (AC-5.2). A caller awaiting `flush()` knows the latest committed
+ *   state is durably persisted; the room is closed straight after, so the final save captures the
+ *   true last edit even when eviction races tldraw's async change delivery.
  */
 export function createSnapshotPersister(opts: {
   save: () => Promise<void>;
+  /**
+   * Optional sink for a COMPLETED save (T5.3, NFR-6: the persist-success half of observability). The
+   * persister calls this once each time `save()` resolves — the server wires it to a structured
+   * `snapshot_saved` log so a successful persist is observable, not just failures. Defaults to a
+   * no-op. Like `onError`, it must never alter control flow: it is called AFTER the write settles and
+   * is wrapped so a throwing hook can never escape into the fire-and-forget debounce timer / flush.
+   */
+  onSuccess?: () => void;
   /**
    * Optional sink for a failed save. The sync server is a long-lived process shared by every board's
    * room, so a transient write failure (e.g. a board deleted mid-session → FK violation) must NEVER
@@ -93,11 +123,15 @@ export function createSnapshotPersister(opts: {
    */
   onError?: (err: unknown) => void;
 }): SnapshotPersister {
-  const { save, onError } = opts;
+  const { save, onSuccess, onError } = opts;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending = false;
   // The save that is currently executing (timer fired or flush invoked it), tracked so flush() can
-  // await an already-running write rather than returning a false "done". Undefined when idle.
+  // await an already-running write before issuing its final one. Undefined when idle.
+  //
+  // We deliberately DON'T track a `pending` boolean to gate flush: tldraw delivers the storage
+  // onChange (-> scheduleSave) via a MicrotaskNotifier (a LATER microtask, not synchronous with the
+  // edit), so on a same-macrotask eviction such a flag can still be false even though the document
+  // just changed. flush() therefore always reads the live snapshot rather than trusting a flag.
   let inFlight: Promise<void> | undefined;
 
   function clear(): void {
@@ -107,12 +141,23 @@ export function createSnapshotPersister(opts: {
     }
   }
 
-  // Run `save()` while tracking it as the in-flight write, clearing the tracker once it settles.
-  // `pending` is reset BEFORE the call so a change arriving mid-write re-arms a fresh save.
+  // Run `save()` while tracking it as the in-flight write, clearing the tracker once it settles. On a
+  // successful write, fire the optional onSuccess hook (the NFR-6 persist-success signal). The hook is
+  // wrapped so a throw from it can never escape into the fire-and-forget timer/flush; it runs AFTER the
+  // write so it never delays the save itself. A rejected save propagates (the caller's .catch routes it
+  // to onError) and does NOT fire onSuccess.
   function runSave(): Promise<void> {
-    pending = false;
     const running = Promise.resolve()
       .then(save)
+      .then(() => {
+        if (onSuccess) {
+          try {
+            onSuccess();
+          } catch {
+            // A logging hook must never crash the long-lived sync process or break the save's promise.
+          }
+        }
+      })
       .finally(() => {
         // Only clear the tracker if it still points at THIS run (a later run may have replaced it).
         if (inFlight === running) inFlight = undefined;
@@ -123,33 +168,41 @@ export function createSnapshotPersister(opts: {
 
   return {
     scheduleSave(): void {
-      pending = true;
       clear();
       timer = setTimeout(() => {
         timer = undefined;
         // The debounce-timer path is fire-and-forget, so a rejected write would otherwise surface as
         // an UNHANDLED rejection and crash the long-lived sync process. Swallow it here and surface
-        // via `onError` (flush() has its own .catch for the eviction path). The state stays pending-
-        // free; the next change re-arms a fresh save, so a transient failure self-heals.
+        // via `onError` (flush() has its own .catch for the eviction path). The next change re-arms a
+        // fresh save, so a transient failure self-heals.
         runSave().catch((err) => onError?.(err));
       }, SNAPSHOT_DEBOUNCE_MS);
     },
     async flush(): Promise<void> {
-      // Drain until the persister is quiescent: no pending change and no in-flight write. The loop
-      // handles a change scheduled while a previous write was still running (so the final committed
-      // state always reflects the last scheduled change — closing the AC-5.2 trailing-edit window).
-      // `clear()` runs each turn because a change scheduled mid-await re-arms the debounce timer; we
-      // cancel it and run the save synchronously here instead of waiting out the window again.
-      while (pending || inFlight) {
-        clear();
-        if (inFlight) {
-          // Swallow a failed write here so a transient DB error can't reject the eviction path; the
-          // injected `save` is responsible for its own logging. We still loop to retry pending state.
-          await inFlight.catch(() => {});
-        }
-        if (pending) await runSave().catch(() => {});
-      }
+      // Cancel the debounce timer: we persist NOW rather than waiting out the window.
       clear();
+      // Drain any write already running (a debounced timer that fired but hasn't committed), so the
+      // final save below observes a settled writer. Swallow its failure here — a transient DB error
+      // must not reject the eviction path; the injected `save` owns its own logging.
+      if (inFlight) await inFlight.catch(() => {});
+      // A fresh change may have re-armed the debounce timer while we awaited the in-flight write;
+      // cancel it too, since the unconditional final save below subsumes it.
+      clear();
+      // The durability barrier: ALWAYS perform one final save of the current state. Because tldraw's
+      // onChange is microtask-deferred (see above), a same-macrotask eviction may not have armed any
+      // save yet; reading the live snapshot via `save` here makes the AC-5.2 promise — "the final
+      // state commits before release" — airtight against tldraw's async change delivery, not reliant
+      // on event-loop ordering.
+      //
+      // This is the MOST CONSEQUENTIAL persist in the system — the last-user-leave / room-eviction
+      // write that commits the departing session's final edits. If it fails (e.g. the board was
+      // deleted mid-session → FK violation on the snapshot UPSERT) the user's last edits are lost, and
+      // NFR-6 (T5.3) requires that failure to be OBSERVABLE. So route the rejection through `onError`
+      // (a structured `snapshot_save_failed` log) — symmetric with the debounce-timer path and with
+      // the success half (`onSuccess` already fires on this flush path). The rejection is still
+      // SWALLOWED after logging: a transient DB error must never reject the eviction path (T5.2), and
+      // `onError` is a side-effect-only logging hook that never alters control flow.
+      await runSave().catch((err) => onError?.(err));
     },
   };
 }

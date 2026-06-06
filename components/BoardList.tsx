@@ -33,13 +33,17 @@ export function BoardList({ boards, now, onRename, onDelete }: BoardListProps) {
   }
 
   return (
-    <ul className="flex flex-col gap-2">
-      {boards.map((board) => (
-        <li key={board.id}>
-          <BoardRow board={board} now={now} onRename={onRename} onDelete={onDelete} />
-        </li>
-      ))}
-    </ul>
+    // A labelled navigation landmark (NFR-7): assistive tech can jump to "Your boards" and the rows
+    // are keyboard-reachable links/buttons within it.
+    <nav aria-label="Your boards">
+      <ul className="flex flex-col gap-2">
+        {boards.map((board) => (
+          <li key={board.id}>
+            <BoardRow board={board} now={now} onRename={onRename} onDelete={onDelete} />
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
 
@@ -113,6 +117,9 @@ function BoardRow({ board, now, onRename, onDelete }: RowHandlers & { board: Boa
             <button
               type="button"
               data-testid="rename-button"
+              // Name the board in the accessible name (NFR-7) so a screen-reader user knows WHICH
+              // board this control acts on; the visible label stays the concise "Rename".
+              aria-label={`Rename ${board.name}`}
               onClick={() => {
                 // Reset the field to the current name each time the editor opens, so a previous
                 // failed/abandoned edit doesn't leave a stale value in the input.
@@ -124,14 +131,22 @@ function BoardRow({ board, now, onRename, onDelete }: RowHandlers & { board: Boa
               Rename
             </button>
           ) : null}
-          {onDelete ? <DeleteControl onConfirm={() => onDelete(board.id)} /> : null}
+          {onDelete ? (
+            <DeleteControl boardName={board.name} onConfirm={() => onDelete(board.id)} />
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-function DeleteControl({ onConfirm }: { onConfirm: () => void | Promise<void> }) {
+function DeleteControl({
+  boardName,
+  onConfirm,
+}: {
+  boardName: string;
+  onConfirm: () => void | Promise<void>;
+}) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -140,6 +155,8 @@ function DeleteControl({ onConfirm }: { onConfirm: () => void | Promise<void> })
       <button
         type="button"
         data-testid="delete-button"
+        // Name the board so assistive tech announces which board's delete this is (NFR-7).
+        aria-label={`Delete ${boardName}`}
         onClick={() => setConfirming(true)}
         className="text-sm text-red-600 hover:text-red-700"
       >
