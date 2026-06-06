@@ -193,6 +193,41 @@ Identity note: cursors/presence carry this browser's `LocalIdentity` because `<B
 via `setUserPreferences` (and `useSync`'s default user store reads those same prefs). The editable-name
 half of AC-6.1 is already covered by `lib/identity.ts`; Phase 4 proves it reaches peers.
 
+## Phase 5 — hardening (T5.1 sync security, T5.2 eviction, T5.3 logs, T5.4 a11y + share link)
+
+All server hardening lives in the `server.on('upgrade')` handler (`server/sync-server.ts`) +
+`server/rooms.ts` `connectionPath`. Do it WITHOUT breaking the existing realtime specs:
+
+- **Origin/same-site allowlist (NFR-4):** the danger is a malicious WEB PAGE opening a cross-site WS
+  (browsers always send `Origin`). So **reject only when `Origin` is PRESENT and NOT allowlisted**;
+  PERMIT a missing `Origin` (non-browser clients — e.g. the raw-`ws` probes in
+  `e2e/sync-server.spec.ts` — send none and already hold the capability id). Allowlist from env
+  (default to the web app's own origin, e.g. `http://localhost:3000` derived from `PORT`/a new
+  `ALLOWED_ORIGIN`/`NEXT_PUBLIC_*`). The browser e2e specs connect from `http://localhost:3000`, which
+  MUST be allowlisted — wire the allowed origin into the playwright sync `webServer` env so the suite
+  stays green. Unit-test the pure `isAllowedOrigin(origin, allowlist)` in the verify lane.
+- **Board existence on connect (NFR-4):** in the upgrade handler, before creating a room, check the
+  board exists (`getBoard(db, id)`); refuse the upgrade (close) if not — stops well-formed-but-unknown
+  ids from allocating rooms. The boards CRUD already has `getBoard`. Note: a board can still be DELETED
+  while a room is warm (the `afterEach` FK-violation log noise) — fix that at the persistence layer:
+  on a save FK violation, **evict the room** (the board is gone, keep nothing) instead of only logging.
+- **Bound message/snapshot size (NFR-4):** `new WebSocketServer({ noServer: true, maxPayload: <bytes> })`
+  (a generous but finite cap, e.g. a few MB — snapshots are whole-document); optionally guard snapshot
+  size on persist. Make the cap a named constant.
+- **Per-IP connection rate limit (NFR-4):** a small in-memory limiter keyed on `req.socket.remoteAddress`
+  (token-bucket or fixed-window). Refuse the upgrade past the limit. Unit-test the pure limiter.
+- **T5.2 last-user-leave persist + eviction (AC-5.2):** ALREADY implemented in Phase 2 (`RoomRegistry`
+  eviction → `dispose()` final flush, read-after-write safe; `rooms.int.test.ts` AC-5.2 + the live
+  `onSessionRemoved`→evict e2e prove it). T5.2 is mostly verification/strengthening — don't rebuild it.
+- **T5.3 observability (NFR-6):** structured (JSON-line) logs for connect/disconnect/persist
+  success+failure/errors; keep `/healthz`. The current `[sync] …` logs already cover the events —
+  formalize them as structured records and pin the contract with a unit test of the log helper.
+- **T5.4 a11y + error states + SHARE LINK (NFR-7, AC-6.2/6.3):** AC-6.2 needs a **"Copy share link"**
+  control (board page / header) that copies the board URL (`window.location.href` — the unguessable id
+  IS the capability; no token). AC-6.3 (open a valid link → admitted) already works. Plus a11y polish
+  on app chrome (board-not-found already exists; rename inline-edit; keyboard nav). Use the platform
+  clipboard API with a graceful fallback; unit-test the pure share-url builder; e2e the copy flow.
+
 ## Source of truth
 
 Verified against the installed type definitions on 2026-06-06:
