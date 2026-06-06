@@ -169,6 +169,49 @@ test("AC-2.2 — creating, moving, resizing, and deleting a shape updates the ca
   expect(await shapeCount(page)).toBe(0);
 });
 
+test("AC-2.2 (user input) — drawing with the toolbar + pointer, nudging with the keyboard, and deleting all update the canvas", async ({
+  page,
+  request,
+}) => {
+  // The programmatic test above pins create/move/resize/delete via the editor API; this one proves the
+  // SAME AC through the real USER-FACING input path (AC-2.2 says "WHEN a user creates… moves… deletes"):
+  // pick a tool from the toolbar, draw with the pointer, nudge + delete with the keyboard.
+  const id = await createBoard(request, `e2e-user-edit-${Date.now()}`);
+  await openBoard(page, id);
+  expect(await shapeCount(page)).toBe(0);
+
+  const canvas = page.locator(".tl-canvas");
+  const box = await canvas.boundingBox();
+  if (!box) {
+    throw new Error("canvas has no bounding box");
+  }
+
+  // CREATE: select the rectangle tool from the real toolbar, then drag on the canvas to draw it.
+  await page.getByTestId("tools.rectangle").click();
+  const startX = box.x + box.width / 2 - 60;
+  const startY = box.y + box.height / 2 - 40;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 120, startY + 80, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(() => shapeCount(page)).toBe(1);
+
+  // tldraw selects the just-drawn shape. MOVE it with the keyboard (arrow keys nudge the selection).
+  const beforeX = await page.evaluate(
+    () => window.__boardEditor?.getCurrentPageShapes()[0]?.x ?? null,
+  );
+  for (let i = 0; i < 5; i++) {
+    await page.keyboard.press("ArrowRight");
+  }
+  await expect
+    .poll(() => page.evaluate(() => window.__boardEditor?.getCurrentPageShapes()[0]?.x ?? null))
+    .not.toBe(beforeX);
+
+  // DELETE the selected shape with the keyboard → the canvas updates immediately.
+  await page.keyboard.press("Delete");
+  await expect.poll(() => shapeCount(page)).toBe(0);
+});
+
 test("AC-2.3 — Undo/Redo keyboard shortcuts reverse and replay the user's own last canvas op", async ({
   page,
   request,

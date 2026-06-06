@@ -104,7 +104,7 @@ Legend: `→` depends on · `[P]` parallelizable · `AC-x.y` from `docs/PRD.md`.
 ## Phase 5 — Hardening & polish  → Phase 4
 *Goal: meet the NFRs; close edge cases.*
 
-- **T5.1 — Sync security**: validate board id + existence on connect; bound message/snapshot size; per-IP connection rate limit. *NFR-4*
+- **T5.1 — Sync security**: validate board id + existence on connect; **enforce an `Origin`/same-site allowlist on the WS `/connect` handshake** (WebSockets bypass the same-origin policy, so the live `useSync` connections shipped in T2.4 are otherwise cross-site-connectable — Phase 2 review); bound message/snapshot size; per-IP connection rate limit. *NFR-4*
 - **T5.2 — Last-user-leave persist** + room eviction. *AC-5.2*
 - **T5.3 [P] — Observability**: structured logs (connect/disconnect/persist/errors); `/healthz`. *NFR-6*
 - **T5.4 [P] — App chrome a11y + error states** (board not found, share link, rename dialog). *NFR-7, AC-6.2*
