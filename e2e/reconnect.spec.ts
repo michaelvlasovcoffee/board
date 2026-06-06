@@ -30,7 +30,7 @@ import type { TLShapeId } from "tldraw";
 // CORRECTNESS (status appears/clears; the edit survives and propagates), never a latency bound — the
 // literal <200ms NFR-1 is deferred to Phase 6 T6.3 (ADR-0012).
 const RECONNECT_TIMEOUT_MS = 20_000;
-const DEBOUNCE_MS = 1500; // server/persistence.ts SNAPSHOT_DEBOUNCE_MS — coalesces within ~2s.
+const SYNC_PORT = process.env.SYNC_PORT ?? "5858";
 
 const createdIds = new Set<string>();
 
@@ -91,6 +91,15 @@ async function createRectangle(page: Page): Promise<TLShapeId> {
   });
 }
 
+// Whether the sync server still holds a warm room for this board (SYNC_DEBUG=1 exposes /debug/rooms,
+// enabled for the e2e sync webServer in playwright.config.ts). Lets us assert eviction deterministically
+// instead of sleeping out the debounce.
+async function roomWarm(request: APIRequestContext, boardId: string): Promise<boolean> {
+  const res = await request.get(`http://localhost:${SYNC_PORT}/debug/rooms?id=${boardId}`);
+  expect(res.ok()).toBeTruthy();
+  return ((await res.json()) as { warm: boolean }).warm;
+}
+
 test.afterEach(async ({ request }) => {
   for (const id of createdIds) {
     await request.delete(`/api/boards/${id}`);
@@ -118,7 +127,7 @@ test("AC-3.4 — a dropped connection surfaces a visible 'reconnecting' status t
   await expect(reconnectingStatus(page)).toBeHidden({ timeout: RECONNECT_TIMEOUT_MS });
 });
 
-test("AC-3.3 — an edit made WHILE offline survives reconnect and is persisted to the server (buffered, not lost)", async ({
+test("AC-3.3 — an edit made WHILE offline survives reconnect: it reaches the server (a peer sees it) and is then persisted", async ({
   page,
   request,
   browser,
@@ -132,21 +141,35 @@ test("AC-3.3 — an edit made WHILE offline survives reconnect and is persisted 
   await page.context().setOffline(true);
   await expect(reconnectingStatus(page)).toBeVisible({ timeout: RECONNECT_TIMEOUT_MS });
   const shapeId = await createRectangle(page);
-  // The edit is present locally even while offline.
+  // The edit is present locally even while offline (it would be 0 if the offline create were dropped).
   expect(await shapeCount(page)).toBe(1);
 
-  // Restore connectivity: tldraw reconnects, rebases the buffered change on the server's state, and
-  // pushes it. The badge clears and the shape is still present locally.
+  // Restore connectivity: tldraw reconnects, rebases the buffered change on the server's state, pushes
+  // it. The badge clears and the shape is still present locally.
   await page.context().setOffline(false);
   await expect(reconnectingStatus(page)).toBeHidden({ timeout: RECONNECT_TIMEOUT_MS });
   await expect.poll(() => sortedShapeIds(page)).toEqual([String(shapeId)]);
 
-  // Prove the buffered edit was FLUSHED to the server (not just kept locally): wait the debounce, close
-  // this page, and reopen in a FRESH context (no shared storage). The shape can only be restored from
-  // the server-side persisted snapshot — so its presence proves the buffered offline edit reached the
-  // server on reconnect and was persisted.
-  await page.waitForTimeout(DEBOUNCE_MS + 1000);
+  // Prove the buffered edit REACHED THE SERVER (not merely kept locally): a fresh peer joining the live
+  // room must see it — the room only has it if the reconnected client pushed it. Deterministic (poll),
+  // no wall-clock sleep (CONVENTIONS §5).
+  const peerContext = await browser.newContext({ baseURL: baseURL ?? "/" });
+  const peer = await peerContext.newPage();
+  try {
+    await openBoard(peer, id);
+    await expect
+      .poll(() => sortedShapeIds(peer), { timeout: RECONNECT_TIMEOUT_MS })
+      .toEqual([String(shapeId)]);
+  } finally {
+    await peerContext.close();
+  }
+
+  // And prove it was PERSISTED: close every client, wait (deterministically) until the room is EVICTED
+  // — eviction flushes the final snapshot to Postgres and drops the in-memory copy — then reopen in a
+  // FRESH context so the room cold-loads from Postgres. The shape's presence can then only come from the
+  // persisted snapshot.
   await page.close();
+  await expect.poll(() => roomWarm(request, id), { timeout: RECONNECT_TIMEOUT_MS }).toBe(false);
 
   const context = await browser.newContext({ baseURL: baseURL ?? "/" });
   try {

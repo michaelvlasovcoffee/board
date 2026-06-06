@@ -50,10 +50,13 @@ declare global {
 // RECONNECT + STATUS (T3.2, AC-3.3/3.4): auto-reconnect, buffering of un-acknowledged local changes,
 // and resync-on-reconnect are ALL provided by tldraw's TLSyncClient inside `useSync` — there is no app
 // code to write for that (ADR-0013). The web app's ONLY job is to SURFACE a "reconnecting" status
-// (AC-3.4): we render an always-mounted overlay badge while the store is connecting (`status ===
-// 'loading'`) or its live connection has dropped (`status === 'synced-remote' && connectionStatus ===
-// 'offline'`, which is what a mid-session WS drop looks like while tldraw auto-reconnects), and clear
-// it once the store is synced AND online. The badge is an OVERLAY over a continuously-mounted <Tldraw>,
+// (AC-3.4): we show the badge while the store is connecting (`status === 'loading'`) or its live
+// connection has dropped (`status === 'synced-remote' && connectionStatus === 'offline'`, what a
+// mid-session WS drop looks like while tldraw auto-reconnects), and clear it once the socket is back
+// (`synced-remote` + `connectionStatus: 'online'`). NOTE: `connectionStatus` reflects the WS connection
+// (it flips to 'online' on socket reconnect), which is the closest signal the store exposes — tldraw
+// then completes its document re-handshake/replay; there is no separate "document fully resynced" flag
+// in the store union, so the badge clears on reconnect, marginally before resync completes. The badge is an OVERLAY over a continuously-mounted <Tldraw>,
 // never a conditional that unmounts it: unmounting <Tldraw> would destroy the in-memory TLSyncClient
 // and its un-acked-change buffer, breaking AC-3.3. So the canvas stays mounted in every recoverable state.
 //
@@ -146,14 +149,21 @@ export function BoardCanvas({ boardId }: BoardCanvasProps): React.ReactElement {
           window.__boardEditor = editor;
         }}
       />
+      {/* An ALWAYS-MOUNTED polite live region so assistive tech announces connect/disconnect
+          transitions (NFR-7): a live region that is inserted/removed wholesale is often NOT announced,
+          whereas one that stays in the DOM and only changes its TEXT is. */}
+      <output aria-live="polite" className="sr-only">
+        {reconnecting ? "Reconnecting to the board…" : ""}
+      </output>
+      {/* The VISIBLE badge (AC-3.4). Conditionally rendered so the visible/hidden e2e assertions stay
+          clean; the screen-reader announcement is handled by the live region above. */}
       {reconnecting ? (
-        <output
+        <div
           data-testid="reconnecting-status"
-          aria-live="polite"
           className="absolute top-2 left-1/2 z-50 -translate-x-1/2 rounded-full bg-amber-500 px-3 py-1 text-sm font-medium text-white shadow"
         >
           Reconnecting…
-        </output>
+        </div>
       ) : null}
     </div>
   );

@@ -220,13 +220,14 @@ test("AC-3.2 — concurrent edits to the SAME shape converge to one identical re
     ]);
 
     // Both contexts must converge to the SAME x for that shape — a single consistent value. Poll until
-    // Alice and Bob agree, then assert they hold the identical record (same id, same x).
+    // Alice and Bob agree AND the agreed value is one of the two CONCURRENT writes (400/900), so the
+    // poll can't latch early on the pre-conflict seed (120) before the conflicting edits have merged.
     await expect
       .poll(
         async () => {
           const a = await shapeX(alice.page, shapeId);
           const b = await shapeX(bob.page, shapeId);
-          return a !== null && a === b ? a : null;
+          return a !== null && a === b && (a === 400 || a === 900) ? a : null;
         },
         { timeout: PROPAGATION_TIMEOUT_MS },
       )

@@ -21,7 +21,10 @@ writer of canvas state (CONVENTIONS §7).
 The **only** new app code is for AC-3.4: a visible status. `useSync` returns a `TLStoreWithStatus` whose
 `synced-remote` variant carries `connectionStatus: 'offline' | 'online'` (verified in
 `@tldraw/editor`'s `TLStoreWithStatus`). On a mid-session WS drop, tldraw keeps `status === 'synced-remote'`
-but flips `connectionStatus` to `'offline'` while it auto-reconnects, then back to `'online'` on resync.
+but flips `connectionStatus` to `'offline'` while it auto-reconnects, then back to `'online'` when the
+socket reconnects — the closest signal the store union exposes. tldraw then completes its document
+re-handshake/replay; there is no separate "document fully resynced" flag, so the badge clears on
+reconnect, marginally before resync completes (the e2e asserts correctness, not that exact instant).
 
 ## Decision
 
