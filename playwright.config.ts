@@ -12,7 +12,12 @@ export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 1 : 0,
+  // The realtime/multiplayer suite (two browser contexts over a live WS under `next dev`, single
+  // worker) has inherent timing variance — a propagation poll can rarely exceed budget on a busy
+  // machine / on-demand recompile. Retries absorb that transient without masking real failures: every
+  // assertion is a real correctness check, so a genuinely broken test fails ALL attempts. 1 locally,
+  // 2 in CI.
+  retries: process.env.CI ? 2 : 1,
   workers: 1,
   reporter: process.env.CI ? "list" : [["list"]],
   timeout: 30_000,

@@ -108,8 +108,10 @@ const rosterNames = (page: Page): Promise<string[]> =>
 
 // The editor's own count of peers (self-excluded), cross-checking the rendered roster against tldraw's
 // presence query. getCollaborators() (NOT ...OnCurrentPage) so a peer on another page still counts.
+// Returns -1 (NOT 0) when the editor isn't ready, so a `toBe(0)` zero-peer check passes only with a LIVE
+// editor reporting zero — never coincidentally because __boardEditor was transiently undefined.
 const peerCount = (page: Page): Promise<number> =>
-  page.evaluate(() => window.__boardEditor?.getCollaborators().length ?? 0);
+  page.evaluate(() => window.__boardEditor?.getCollaborators().length ?? -1);
 
 test.afterEach(async ({ request }) => {
   for (const id of createdIds) {

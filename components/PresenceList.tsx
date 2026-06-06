@@ -20,11 +20,13 @@ import { useEditor, useValue } from "tldraw";
 //     the latter filters to peers on the SAME tldraw page, so a collaborator who scrolls to another
 //     page would vanish from the roster though they're still an active collaborator. getCollaborators()
 //     returns one (latest) presence record per peer userId and already EXCLUDES self (its query is
-//     `userId neq self`), so a returned collaborator is necessarily a peer.
+//     `userId neq self`), so a returned collaborator is necessarily a distinct peer.
 //   • self is added explicitly from editor.user (a board always has at least the local user, so self is
-//     always present), and the roster dedupes by userId so self can never be double-counted.
-// Each member contributes a NAME + COLOR row (AC-4.2). userId (tldraw's `user:`-prefixed id) is the
-// stable React key and dedupe key.
+//     always present). NOTE: self CANNOT collide with a peer here — peer presence ids are the
+//     `user:`-prefixed form (`createUserId(prefs.id)`) while `editor.user.getId()` is the RAW prefs id,
+//     a different id-space — AND getCollaborators() already excludes self. The `seen` set below is a
+//     purely defensive guard against a DUPLICATE PEER record, not a self-vs-peer dedup.
+// Each member contributes a NAME + COLOR row (AC-4.2). userId is the stable React key.
 
 type RosterMember = {
   /** tldraw user id (`user:`-prefixed); unique per collaborator — React key and dedupe key. */
@@ -50,19 +52,17 @@ export function PresenceList(): React.ReactElement {
       color: editor.user.getColor(),
       isSelf: true,
     };
-    // Seed the dedupe map with self FIRST so self always wins its userId slot and is counted once,
-    // even in the (query-excluded, defensive) case where a self presence record slips into peers.
-    const byUserId = new Map<string, RosterMember>([[self.userId, self]]);
+    // self first (always present), then each peer. getCollaborators() already excludes self and returns
+    // one record per peer userId; `seen` is a defensive guard against a duplicate PEER record only (it
+    // can never suppress a peer on self's account — see the id-space note above).
+    const members: RosterMember[] = [self];
+    const seen = new Set<string>([self.userId]);
     for (const c of editor.getCollaborators()) {
-      if (byUserId.has(c.userId)) continue;
-      byUserId.set(c.userId, {
-        userId: c.userId,
-        name: c.userName,
-        color: c.color,
-        isSelf: false,
-      });
+      if (seen.has(c.userId)) continue;
+      seen.add(c.userId);
+      members.push({ userId: c.userId, name: c.userName, color: c.color, isSelf: false });
     }
-    return [...byUserId.values()];
+    return members;
   }, [editor]);
 
   return (

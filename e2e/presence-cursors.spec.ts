@@ -174,7 +174,10 @@ const broadcastCursor = (page: Page): Promise<{ x: number; y: number } | null> =
 
 // Read THIS page's view of its peers (collaborators on the current page), projected to the fields
 // AC-4.1 requires: userName + color + cursor position. The editor's collaborators query already
-// excludes self, so every entry is a remote peer.
+// excludes self, so every entry is a remote peer. NOTE: we use ...OnCurrentPage() because CURSORS are
+// page-local (a peer only has a cursor on the page they're viewing); the single-page MVP board keeps
+// both clients on the same page, so the `toHaveLength(1)` checks below hold. (The roster spec, which is
+// page-AGNOSTIC, uses getCollaborators() instead.)
 const peerCursors = (page: Page): Promise<PeerCursor[]> =>
   page.evaluate(() => {
     const editor = window.__boardEditor;

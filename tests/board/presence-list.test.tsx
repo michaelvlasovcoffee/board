@@ -7,11 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // WebSocket + two-context behaviour that happy-dom cannot exercise — that is proven by the two-context
 // Playwright gate (e2e/presence-list.spec.ts). Here we mock `tldraw` and assert ONLY the pure roster
 // derivation this component owns, against a fake editor we drive directly:
-//   • the roster is self + every peer, ONE row per distinct userId (peers come deduped from
-//     editor.getCollaborators(), self is added explicitly), so SELF appears exactly once even if a
-//     stale self presence record were ever to slip through;
+//   • the roster is self + every peer, ONE row per distinct peer userId (peers come from
+//     editor.getCollaborators(), self is added explicitly); a duplicate PEER record is deduped;
 //   • each row shows that member's NAME and COLOR (AC-4.2: "a name + color row");
-//   • SELF is always present (a board always has at least the local user);
+//   • SELF is always present (a board always has at least the local user) and appears exactly once
+//     (it is added explicitly, once — NOT via self-vs-peer dedup, which can't fire: self's raw prefs id
+//     and a peer's `user:`-prefixed presence id are different id-spaces, and getCollaborators() excludes
+//     self anyway);
 //   • when editor.getCollaborators() changes (a peer LEAVES), that peer's row is dropped.
 //
 // We read peers via editor.getCollaborators() — NOT getCollaboratorsOnCurrentPage(): the latter filters
@@ -34,7 +36,9 @@ type FakeEditor = {
 let collaborators: FakeCollaborator[] = [];
 
 const SELF = {
-  id: "user:self0000000000000self",
+  // editor.user.getId() returns the RAW preferences id (NO `user:` prefix) — unlike a peer's presence
+  // userId, which is the `user:`-prefixed form. Using a realistic raw id here keeps the dedup test honest.
+  id: "self0000000000000000s",
   name: "Self User",
   color: "#02B1CC",
 };
@@ -111,14 +115,25 @@ describe("PresenceList", () => {
     expect(swatch).toHaveStyle({ backgroundColor: ALICE.color });
   });
 
-  it("shows self exactly once (deduped by userId; self is never double-counted)", () => {
-    // Even if a stale self presence record were present, the roster must dedupe by userId so self shows
-    // once. getCollaborators() already excludes self, but the dedupe is the contract we pin here.
-    collaborators = [{ userId: SELF.id, userName: SELF.name, color: SELF.color }, ALICE];
+  it("shows self exactly once (self is added once, never duplicated by a peer)", () => {
+    // self is added explicitly, so it's one row. A peer can't collide with it: real peer ids are
+    // `user:`-prefixed while self's id is raw, and getCollaborators() excludes self. With one real peer,
+    // the roster is exactly self + that peer, and self's name appears exactly once.
+    collaborators = [ALICE];
     render(<PresenceList />);
-    // self (deduped) + Alice = 2 rows; self's name appears exactly once.
     expect(members()).toHaveLength(2);
     expect(screen.getAllByText(SELF.name)).toHaveLength(1);
+  });
+
+  it("dedupes a DUPLICATE PEER record (one row per distinct peer userId; first wins)", () => {
+    // getCollaborators() returns one record per peer in practice; this pins the actual purpose of the
+    // `seen` guard: if a duplicate peer userId ever appeared, the roster still shows that peer once.
+    collaborators = [ALICE, { ...ALICE, userName: "Alice (stale duplicate)" }];
+    render(<PresenceList />);
+    // self + Alice (once) = 2 rows; the first record wins, the stale duplicate is dropped.
+    expect(members()).toHaveLength(2);
+    expect(screen.getByText(ALICE.userName)).toBeInTheDocument();
+    expect(screen.queryByText("Alice (stale duplicate)")).not.toBeInTheDocument();
   });
 
   it("drops a peer's row when they leave (getCollaborators no longer returns them)", () => {
